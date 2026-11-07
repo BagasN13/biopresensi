@@ -1,0 +1,12 @@
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+*.log
+
+# Backend Python/Flask
+backend/data/
+backend/models/*.onnx
+__pycache__/
+.venv/
