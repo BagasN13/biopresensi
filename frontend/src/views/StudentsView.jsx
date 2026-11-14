@@ -7,6 +7,7 @@ import { downloadCsv } from '../utils/csv'
 const MIN_WIDTH = 640
 const MIN_HEIGHT = 480
 const COMPLETE_PHOTOS = 28
+const PAGE_SIZE = 8
 
 function readImageSize(file) {
   return new Promise((resolve, reject) => {
@@ -42,6 +43,7 @@ export default function StudentsView({
   const [fileReport, setFileReport] = useState(null)
   const [importReport, setImportReport] = useState(null)
   const [importing, setImporting] = useState(false)
+  const [page, setPage] = useState(1)
   const importInputRef = useRef(null)
 
   useEffect(() => {
@@ -81,6 +83,29 @@ export default function StudentsView({
       return matchesQuery && matchesFilter
     })
   }, [students, query, filter])
+
+  const pageCount = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE))
+  const safePage = Math.min(page, pageCount)
+  const pageStart = (safePage - 1) * PAGE_SIZE
+  const pageItems = filtered.slice(pageStart, pageStart + PAGE_SIZE)
+
+  useEffect(() => {
+    setPage(1)
+  }, [query, filter])
+
+  useEffect(() => {
+    setPage((current) => Math.min(current, pageCount))
+  }, [pageCount])
+
+  function changePage(nextPage) {
+    const bounded = Math.min(Math.max(1, nextPage), pageCount)
+    setPage(bounded)
+    const start = (bounded - 1) * PAGE_SIZE
+    const items = filtered.slice(start, start + PAGE_SIZE)
+    if (items.length > 0 && !items.some((student) => student.id === selectedId)) {
+      setSelectedId(items[0].id)
+    }
+  }
 
   const selected =
     students.find((student) => student.id === selectedId) ?? filtered[0] ?? null
@@ -396,7 +421,7 @@ export default function StudentsView({
                     Tidak ada mahasiswa yang cocok dengan pencarian atau filter.
                   </p>
                 ) : (
-                  filtered.map((student) => (
+                  pageItems.map((student) => (
                     <button
                       key={student.id}
                       type="button"
@@ -439,6 +464,39 @@ export default function StudentsView({
                     </button>
                   ))
                 )}
+
+                {filtered.length > 0 ? (
+                  <div className="student-pagination">
+                    <span className="student-pagination__info">
+                      Menampilkan {pageStart + 1}–
+                      {Math.min(pageStart + PAGE_SIZE, filtered.length)} dari{' '}
+                      {filtered.length} mahasiswa
+                    </span>
+                    <div className="student-pagination__controls">
+                      <button
+                        type="button"
+                        className="chip-btn"
+                        onClick={() => changePage(safePage - 1)}
+                        disabled={safePage <= 1}
+                      >
+                        <Icon name="chevron_left" size={16} />
+                        Sebelumnya
+                      </button>
+                      <span className="student-pagination__page">
+                        Halaman {safePage} / {pageCount}
+                      </span>
+                      <button
+                        type="button"
+                        className="chip-btn"
+                        onClick={() => changePage(safePage + 1)}
+                        disabled={safePage >= pageCount}
+                      >
+                        Berikutnya
+                        <Icon name="chevron_right" size={16} />
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
               </div>
             </div>
 

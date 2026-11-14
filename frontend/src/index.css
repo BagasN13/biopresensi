@@ -1312,6 +1312,46 @@ a {
   color: var(--on-surface-variant);
 }
 
+.student-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 10px 16px;
+  background: var(--surface-container-low);
+  border-top: 1px solid var(--surface-container);
+  font: 500 11px/14px var(--font-mono);
+  color: var(--on-surface-variant);
+}
+
+.student-pagination__controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.student-pagination__controls .chip-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.student-pagination__controls .chip-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.student-pagination__controls .chip-btn:disabled:hover {
+  background: var(--surface-container);
+}
+
+.student-pagination__page {
+  color: var(--on-surface);
+  white-space: nowrap;
+}
+
 .student-row {
   display: flex;
   align-items: center;
