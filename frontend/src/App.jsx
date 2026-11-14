@@ -62,6 +62,13 @@ export default function App() {
     load()
   }, [load])
 
+  const refreshDb = useCallback(async () => {
+    const data = await api.fetchAppData()
+    setDb(data)
+    setElapsed(data.session?.elapsedSec ?? 0)
+    setThreshold(data.session?.threshold ?? 0.62)
+  }, [])
+
   useEffect(() => {
     if (window.location.hash !== `#${view}`) {
       window.location.hash = view
@@ -227,16 +234,26 @@ export default function App() {
     setCameraRefresh((value) => value + 1)
   }, [])
 
-  const handleAddStudent = useCallback(async (payload) => {
-    const student = await api.createStudent(payload)
-    setDb((previous) =>
-      previous ? { ...previous, students: [...previous.students, student] } : previous,
-    )
-    return student
-  }, [])
+  const handleAddStudent = useCallback(
+    async (payload) => {
+      const student = await api.createStudent(payload)
+      await refreshDb()
+      return student
+    },
+    [refreshDb],
+  )
+
+  const handleUpdateStudent = useCallback(
+    async (studentId, payload) => {
+      const student = await api.updateStudent(studentId, payload)
+      await refreshDb()
+      return student
+    },
+    [refreshDb],
+  )
 
   const handleEnrollPhoto = useCallback(async (studentId, file) => {
-    const student = await api.enrollPhoto(studentId, file)
+    const student = await api.uploadStudentPhoto(studentId, file)
     setDb((previous) =>
       previous
         ? {
@@ -249,6 +266,30 @@ export default function App() {
     )
     return student
   }, [])
+
+  const handleReplacePhoto = useCallback(async (studentId, file) => {
+    const student = await api.replaceStudentPhoto(studentId, file)
+    setDb((previous) =>
+      previous
+        ? {
+            ...previous,
+            students: previous.students.map((item) =>
+              item.id === student.id ? { ...item, ...student } : item,
+            ),
+          }
+        : previous,
+    )
+    return student
+  }, [])
+
+  const handleImportStudents = useCallback(
+    async (file) => {
+      const data = await api.importStudents(file)
+      await refreshDb()
+      return data.summary
+    },
+    [refreshDb],
+  )
 
   const handleCorrectAttendance = useCallback(
     async ({ studentId, status }) => {
@@ -356,7 +397,10 @@ export default function App() {
             students={db.students}
             reserveSubjects={db.reserveSubjects}
             onAddStudent={handleAddStudent}
+            onUpdateStudent={handleUpdateStudent}
             onEnrollPhoto={handleEnrollPhoto}
+            onReplacePhoto={handleReplacePhoto}
+            onImportStudents={handleImportStudents}
           />
         ) : null}
 

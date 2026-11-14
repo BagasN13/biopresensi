@@ -1,9 +1,9 @@
--- BioPresensi — schema awal MySQL/MariaDB (XAMPP).
+﻿-- BioPresensi — schema awal MySQL/MariaDB (XAMPP).
 -- Dijalankan di database `biopresensi` (lihat backend/migrate.py).
 -- Semua tabel InnoDB + utf8mb4 agar nama (mis. "Sya'idah") aman.
 
 CREATE TABLE IF NOT EXISTS students (
-    id          VARCHAR(8)   NOT NULL,
+    id          VARCHAR(16)  NOT NULL,
     name        VARCHAR(120) NOT NULL,
     nim         VARCHAR(20)  NOT NULL,
     program     VARCHAR(80)  NOT NULL,
@@ -16,7 +16,7 @@ CREATE TABLE IF NOT EXISTS students (
 -- Satu baris per foto enrollment yang diunggah.
 CREATE TABLE IF NOT EXISTS photos (
     id          INT UNSIGNED NOT NULL AUTO_INCREMENT,
-    student_id  VARCHAR(8)   NOT NULL,
+    student_id  VARCHAR(16)  NOT NULL,
     filename    VARCHAR(255) NOT NULL,
     sha256      CHAR(64)     NOT NULL,
     created_at  DATETIME     NOT NULL,
@@ -63,7 +63,7 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE TABLE IF NOT EXISTS attendance (
     id           INT UNSIGNED NOT NULL AUTO_INCREMENT,
     session_id   VARCHAR(16)  NOT NULL,
-    student_id   VARCHAR(8)   NOT NULL,
+    student_id   VARCHAR(16)  NOT NULL,
     recorded_at  DATETIME     NOT NULL,
     score        DOUBLE       NULL,
     method       ENUM('Otomatis', 'Koreksi') NOT NULL,

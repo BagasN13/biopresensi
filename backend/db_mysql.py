@@ -6,6 +6,7 @@ dikembalikan sebagai string ISO (dengan offset lokal) agar serializer frontend
 tidak berubah.
 """
 
+import re
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -13,7 +14,7 @@ from pathlib import Path
 import pymysql
 from pymysql.cursors import DictCursor
 
-from db import SEED_STUDENTS, iso, now_local
+from db import SEED_STUDENTS, iso, now_local, student_sort_key
 
 SCHEMA_PATH = Path(__file__).resolve().parent / "migrations" / "001_init.sql"
 
@@ -26,7 +27,7 @@ def _db_time(moment):
 
 
 def _schema_statements():
-    sql = SCHEMA_PATH.read_text(encoding="utf-8")
+    sql = SCHEMA_PATH.read_text(encoding="utf-8-sig")
     cleaned = [
         line for line in sql.splitlines() if not line.strip().startswith("--")
     ]
@@ -128,7 +129,7 @@ class MySqlDatabase:
                     "ORDER BY s.id"
                 )
                 rows = [self._row(row) for row in cursor.fetchall()]
-        return rows
+        return sorted(rows, key=lambda row: student_sort_key(row["id"]))
 
     def get_student(self, student_id):
         with self.connect() as connection:
@@ -143,23 +144,65 @@ class MySqlDatabase:
                 )
                 return self._row(cursor.fetchone())
 
-    def create_student(self, name, nim, program="Teknik Informatika", note=None):
+    def create_student(
+        self, name, nim, program="Teknik Informatika", note=None, student_id=None
+    ):
         with self.connect() as connection:
             with connection.cursor() as cursor:
-                cursor.execute("SELECT id FROM students")
-                numbers = []
-                for row in cursor.fetchall():
-                    try:
-                        numbers.append(int(row["id"][1:]))
-                    except (TypeError, ValueError, IndexError):
-                        continue
-                student_id = f"S{max(numbers, default=0) + 1:02d}"
+                if student_id is None:
+                    cursor.execute("SELECT id FROM students")
+                    numbers = []
+                    for row in cursor.fetchall():
+                        match = re.fullmatch(r"S(\d+)", row["id"] or "")
+                        if match:
+                            numbers.append(int(match.group(1)))
+                    student_id = f"S{max(numbers, default=0) + 1:02d}"
                 cursor.execute(
                     "INSERT INTO students (id, name, nim, program, note, created_at) "
                     "VALUES (%s, %s, %s, %s, %s, %s)",
                     (student_id, name, nim, program, note, _db_time(now_local())),
                 )
         return self.get_student(student_id)
+
+    def update_student(self, student_id, name, nim, note=None, new_id=None):
+        """Perbarui data mahasiswa; ID anak ikut berubah lewat ON UPDATE CASCADE."""
+        target = new_id or student_id
+        with self.connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT id FROM students WHERE id = %s", (student_id,)
+                )
+                if cursor.fetchone() is None:
+                    return None
+                cursor.execute(
+                    "UPDATE students SET id = %s, name = %s, nim = %s, note = %s "
+                    "WHERE id = %s",
+                    (target, name, nim, note, student_id),
+                )
+                if target != student_id:
+                    cursor.execute(
+                        "UPDATE photos SET filename = CONCAT(%s, SUBSTRING(filename, "
+                        "CHAR_LENGTH(%s) + 1)) WHERE student_id = %s",
+                        (target, student_id, target),
+                    )
+        return self.get_student(target)
+
+    def delete_student(self, student_id):
+        with self.connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute("DELETE FROM students WHERE id = %s", (student_id,))
+
+    def delete_student_photos(self, student_id):
+        with self.connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT filename FROM photos WHERE student_id = %s", (student_id,)
+                )
+                filenames = [row["filename"] for row in cursor.fetchall()]
+                cursor.execute(
+                    "DELETE FROM photos WHERE student_id = %s", (student_id,)
+                )
+        return filenames
 
     # Sessions ---------------------------------------------------------
 

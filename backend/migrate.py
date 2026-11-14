@@ -50,7 +50,7 @@ def connect():
 
 
 def read_statements(path):
-    lines = path.read_text(encoding="utf-8").splitlines()
+    lines = path.read_text(encoding="utf-8-sig").splitlines()
     cleaned = [
         line for line in lines if not line.strip().startswith("--")
     ]

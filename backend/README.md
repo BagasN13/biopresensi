@@ -9,7 +9,7 @@ rekap CSV, skrip evaluasi, dan penyajian frontend React yang sudah terintegrasi.
 - **Python 3.11 + Flask 3.1.3**, sesuai PRD bagian 16. Ini menyimpang dari default
   Laravel di `AGENT.md` karena pipeline wajah membutuhkan OpenCV/Python (YuNet + SFace).
   Keputusan ini mengikuti PRD dan permintaan pengguna.
-- **OpenCV 4.12** (`FaceDetectorYN`, `FaceRecognizerSF`), **NumPy**, **SQLite**.
+- **OpenCV 4.12** (`FaceDetectorYN`, `FaceRecognizerSF`), **NumPy**, **MySQL/MariaDB** (XAMPP) atau **SQLite**.
 - Tidak memakai PyTorch/TensorFlow/dlib, tidak memakai CORS terbuka.
 - `pip freeze` dikunci di `requirements.txt`.
 
@@ -56,7 +56,7 @@ Migrasi ada di `migrations/` dan dicatat di tabel `schema_migrations`.
 
 | Tabel | Kolom penting |
 | --- | --- |
-| `students` | `id` (`S01`…), `name`, `nim` UNIQUE, `program`, `note`, `created_at` |
+| `students` | `id` (`S01` atau `ID-59`, maks. 16 karakter), `name`, `nim` UNIQUE, `program`, `note`, `created_at` |
 | `photos` | `id`, `student_id` FK, `filename`, `sha256`, `created_at`; unik per mahasiswa+hash |
 | `embeddings` | `id`, `photo_id` FK, `model`, `dim`, `vector` BLOB (float32 512 byte) |
 | `sessions` | `id` (`SESI-01`…), metadata sesi, `threshold`, `start_at`, `end_at` |
@@ -107,9 +107,13 @@ tidak tersedia, label jatuh kembali ke `Kamera N` beserta resolusi.
 | GET | `/api/health` | Status server, pipeline, kamera |
 | GET | `/api/app-data` | Bootstrap: sesi, mahasiswa, presensi, evaluasi |
 | GET | `/api/students` | Daftar mahasiswa + jumlah foto |
-| POST | `/api/students` | `{name, nim, program?, note?}` |
+| POST | `/api/students` | `{id?, name, nim, program?, note?}`; ID dibuat otomatis bila kosong |
 | GET | `/api/students/{id}` | Detail mahasiswa |
-| POST | `/api/students/{id}/enroll` | Multipart `file`; nama wajib `S01_kondisi_variasi_1.jpg` |
+| PATCH | `/api/students/{id}` | Ubah `{id?, name?, nim?, note?}`; foto & presensi ikut pindah bila ID berubah |
+| POST | `/api/students/{id}/photo` | Multipart `file`; tambah foto enrollment, nama berkas bebas |
+| PUT | `/api/students/{id}/photo` | Multipart `file`; ganti seluruh foto enrollment mahasiswa |
+| POST | `/api/students/import` | Multipart `file` `.xlsx`; sinkronkan daftar kelas berdasarkan NIM |
+| POST | `/api/students/{id}/enroll` | Multipart `file`; nama wajib `S01_kondisi_variasi_1.jpg` atau `ID-59_...` |
 | GET | `/api/sessions` | Daftar sesi |
 | POST | `/api/sessions` | Buka sesi baru |
 | GET | `/api/sessions/{id}` | Detail sesi |
@@ -128,17 +132,25 @@ tidak tersedia, label jatuh kembali ke `Kamera N` beserta resolusi.
 | GET | `/api/evaluation` | Laporan evaluasi terakhir |
 
 Database di-seed dengan 10 mahasiswa dan satu sesi tertutup (`SESI-01`) agar UI
-punya konteks awal. Kamera baru aktif saat sesi dibuka.
+punya konteks awal. Kamera baru aktif saat sesi dibuka. Setelah **Impor Excel**,
+daftar seed diganti oleh data kelas; impor berikutnya memperbarui baris yang sama
+(dicocokkan lewat NIM) dan menghapus mahasiswa yang tidak ada di berkas.
 
 ## Enrollment
 
 - Ekstensi dan isi harus JPEG (magic bytes diperiksa), minimal 640×480.
-- Nama berkas divalidasi `^S\d{2}_[a-z]+_[a-z]+_[12]\.jpg$` dan kode subjek harus
-  cocok dengan mahasiswa tujuan.
+- `POST /api/students/{id}/photo` menerima nama berkas bebas dan menyimpan nama
+  acak di server; `PUT` pada path yang sama mengganti seluruh foto lama.
+- `POST /api/students/{id}/enroll` tetap tersedia untuk dataset evaluasi dan
+  mewajibkan nama `^[A-Za-z0-9-]{1,16}_[a-z]+_[a-z]+_[12]\.jpg$` dengan kode
+  subjek yang cocok.
 - Harus tepat satu wajah, lolos cek blur/kecerahan/ukuran.
 - Foto disimpan ulang tanpa EXIF dengan nama acak di `data/enrollments/<id>/`;
   path internal tidak dikembalikan API.
-- Duplikat foto (SHA-256 sama) ditolak.
+- Duplikat foto (SHA-256 sama) ditolak untuk penambahan; penggantian foto selalu
+  menghapus foto lama lebih dulu.
+- Saat ID mahasiswa diubah, folder foto dan baris `photos`/`attendance`
+  dipindahkan ke ID baru; galeri dikosongkan cache-nya.
 
 ## Evaluasi
 
@@ -157,8 +169,10 @@ dan ablation SFace vs HOG vs LBP. Dataset 280 foto belum tersedia di repositori.
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-9 tes API lulus (bootstrap, sesi, mahasiswa, threshold, presensi manual, CSV,
-validasi enrollment, evaluasi kosong). Kamera asli juga diuji terpisah: index 0
+12 tes API lulus (bootstrap, sesi, mahasiswa, threshold, presensi manual, CSV,
+validasi enrollment, evaluasi kosong, PATCH mahasiswa yang memindahkan
+ID/foto/presensi, penggantian foto, dan impor Excel idempoten). Kamera asli juga
+diuji terpisah: index 0
 terhubung pada 1280×720, frame MJPEG dihasilkan, dan perpindahan index berjalan.
 `pip-audit -r requirements.txt`: tidak ada kerentanan yang diketahui.
 

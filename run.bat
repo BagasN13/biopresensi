@@ -10,7 +10,7 @@ if not exist ".venv\Scripts\python.exe" (
   if errorlevel 1 goto :error
 ) else (
   echo [1/3] Virtual environment ditemukan.
-  ".venv\Scripts\python.exe" -c "import pymysql, pygrabber" >nul 2>&1
+  ".venv\Scripts\python.exe" -c "import pymysql, pygrabber, openpyxl" >nul 2>&1
   if errorlevel 1 (
     echo [1/3] Memasang dependensi Python yang baru...
     ".venv\Scripts\python.exe" -m pip install --disable-pip-version-check -r requirements.txt

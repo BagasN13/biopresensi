@@ -81,6 +81,19 @@ class ApiTestCase(unittest.TestCase):
         )
         self.assertEqual(invalid.status_code, 400)
 
+        custom = self.client.post(
+            "/api/students",
+            json={"id": "ID-99", "name": "Kode Manual", "nim": "2108101098"},
+        )
+        self.assertEqual(custom.status_code, 201, custom.get_json())
+        self.assertEqual(custom.get_json()["student"]["id"], "ID-99")
+
+        no_nim = self.client.post(
+            "/api/students",
+            json={"name": "Tanpa NIM", "nim": "-"},
+        )
+        self.assertEqual(no_nim.status_code, 201, no_nim.get_json())
+
     def test_threshold_update_and_validation(self):
         response = self.client.patch(
             "/api/sessions/SESI-01", json={"threshold": 0.7}
@@ -184,6 +197,145 @@ class ApiTestCase(unittest.TestCase):
             content_type="multipart/form-data",
         )
         self.assertEqual(response.status_code, 400)
+
+    def _enroll(self, student_id, filename, shade=180):
+        image = np.full((480, 640, 3), shade, dtype=np.uint8)
+        ok, encoded = cv2.imencode(".jpg", image)
+        self.assertTrue(ok)
+        raw = encoded.tobytes()
+        face = np.zeros((1, 15), dtype=np.float32)
+        face[0, :4] = [100, 100, 200, 200]
+        face[0, -1] = 0.99
+        vector = np.ones(128, dtype=np.float32) / np.sqrt(128)
+        pipeline = self.app.extensions["biopresensi"]["pipeline"]
+        with patch.object(pipeline, "detect", return_value=face), patch.object(
+            pipeline, "quality_check", return_value=(True, "ok")
+        ), patch.object(pipeline, "embedding", return_value=vector):
+            return self.client.post(
+                f"/api/students/{student_id}/enroll",
+                data={"file": (io.BytesIO(raw), filename)},
+                content_type="multipart/form-data",
+            )
+
+    def test_patch_student_moves_id_photos_and_attendance(self):
+        enrolled = self._enroll("S01", "S01_ekspresi_netral_1.jpg")
+        self.assertEqual(enrolled.status_code, 201)
+
+        self.client.post("/api/sessions/SESI-01/open")
+        self.client.post(
+            "/api/sessions/SESI-01/attendance",
+            json={"student_id": "S01", "status": "Hadir"},
+        )
+
+        response = self.client.patch(
+            "/api/students/S01",
+            json={"id": "ID-59", "name": "Nama Baru", "nim": "2111102441041"},
+        )
+        self.assertEqual(response.status_code, 200, response.get_json())
+        student = response.get_json()["student"]
+        self.assertEqual(student["id"], "ID-59")
+        self.assertEqual(student["name"], "Nama Baru")
+        self.assertEqual(student["photos"], 1)
+
+        self.assertEqual(self.client.get("/api/students/S01").status_code, 404)
+        moved = Path(self.tmp.name) / "enrollments" / "ID-59"
+        self.assertEqual(len(list(moved.glob("*.jpg"))), 1)
+
+        rows = self.client.get("/api/sessions/SESI-01/attendance").get_json()[
+            "attendance"
+        ]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["studentId"], "ID-59")
+
+        conflict = self.client.patch("/api/students/S02", json={"id": "ID-59"})
+        self.assertEqual(conflict.status_code, 409)
+
+        duplicate_nim = self.client.patch(
+            "/api/students/S02", json={"nim": "2111102441041"}
+        )
+        self.assertEqual(duplicate_nim.status_code, 409)
+
+        invalid = self.client.patch("/api/students/S02", json={"id": "a b"})
+        self.assertEqual(invalid.status_code, 400)
+
+    def test_replace_student_photo(self):
+        first = self._enroll("S01", "S01_ekspresi_netral_1.jpg", shade=120)
+        self.assertEqual(first.status_code, 201)
+
+        image = np.full((480, 640, 3), 40, dtype=np.uint8)
+        ok, encoded = cv2.imencode(".jpg", image)
+        self.assertTrue(ok)
+        raw = encoded.tobytes()
+        face = np.zeros((1, 15), dtype=np.float32)
+        face[0, :4] = [100, 100, 200, 200]
+        face[0, -1] = 0.99
+        vector = np.ones(128, dtype=np.float32) / np.sqrt(128)
+        pipeline = self.app.extensions["biopresensi"]["pipeline"]
+        with patch.object(pipeline, "detect", return_value=face), patch.object(
+            pipeline, "quality_check", return_value=(True, "ok")
+        ), patch.object(pipeline, "embedding", return_value=vector):
+            response = self.client.put(
+                "/api/students/S01/photo",
+                data={"file": (io.BytesIO(raw), "foto-baru.jpg")},
+                content_type="multipart/form-data",
+            )
+        self.assertEqual(response.status_code, 200, response.get_json())
+        self.assertEqual(response.get_json()["student"]["photos"], 1)
+        stored = list((Path(self.tmp.name) / "enrollments" / "S01").glob("*.jpg"))
+        self.assertEqual(len(stored), 1)
+
+    def test_import_students_from_excel_syncs_by_nim(self):
+        from openpyxl import Workbook
+
+        enrolled = self._enroll("S01", "S01_ekspresi_netral_1.jpg")
+        self.assertEqual(enrolled.status_code, 201)
+
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.append(["NO", "NIM", "Nama Mahasiswa", "ID_SESI 1", "Tanda/Keterangan"])
+        sheet.append([1, "2108101001", "BAGASNANTA PURNOMO", "ID-1", ""])
+        sheet.append([2, "2111102441041", "SAIPUL", "", ""])
+        sheet.append([3, "2211102441018", "RIDHO RAHMAESA", "ID-1", ""])
+        buffer = io.BytesIO()
+        workbook.save(buffer)
+        workbook.close()
+
+        response = self.client.post(
+            "/api/students/import",
+            data={"file": (io.BytesIO(buffer.getvalue()), "kelas.xlsx")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(response.status_code, 200, response.get_json())
+        data = response.get_json()
+        self.assertEqual(data["summary"]["total"], 3)
+        self.assertEqual(data["summary"]["updated"], 1)
+        self.assertEqual(data["summary"]["created"], 2)
+        self.assertEqual(data["summary"]["removed"], 9)
+        self.assertEqual(data["summary"]["errors"], [])
+
+        students = {student["id"]: student for student in data["students"]}
+        self.assertEqual(set(students), {"ID-1", "ID-2", "ID-3"})
+        self.assertEqual(students["ID-1"]["name"], "BAGASNANTA PURNOMO")
+        self.assertEqual(students["ID-1"]["photos"], 1)
+        self.assertEqual(students["ID-2"]["nim"], "2111102441041")
+        assigned = {item["name"]: item["id"] for item in data["summary"]["assigned"]}
+        self.assertEqual(assigned["SAIPUL"], "ID-2")
+        self.assertEqual(assigned["RIDHO RAHMAESA"], "ID-3")
+
+        moved = Path(self.tmp.name) / "enrollments" / "ID-1"
+        self.assertEqual(len(list(moved.glob("*.jpg"))), 1)
+
+        # Impor ulang tidak menggandakan mahasiswa dan mempertahankan foto.
+        again = self.client.post(
+            "/api/students/import",
+            data={"file": (io.BytesIO(buffer.getvalue()), "kelas.xlsx")},
+            content_type="multipart/form-data",
+        )
+        summary = again.get_json()["summary"]
+        self.assertEqual(summary["created"], 0)
+        self.assertEqual(summary["removed"], 0)
+        self.assertEqual(summary["updated"], 3)
+        self.assertEqual(len(again.get_json()["students"]), 3)
 
     def test_evaluation_endpoint_without_report(self):
         response = self.client.get("/api/evaluation")

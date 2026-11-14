@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import sqlite3
 import uuid
 from datetime import datetime
@@ -28,8 +29,11 @@ LOGGER = logging.getLogger(__name__)
 
 INTEGRITY_ERRORS = (sqlite3.IntegrityError, MySqlIntegrityError)
 
-ENROLLMENT_PATTERN = re.compile(r"^S(\d{2})_[a-z]+_[a-z]+_[12]\.jpg$")
-NIM_PATTERN = re.compile(r"^\d{6,20}$")
+STUDENT_ID_PATTERN = re.compile(r"^(?=.*[A-Za-z0-9])[A-Za-z0-9-]{1,16}$")
+NIM_PATTERN = re.compile(r"^(?:\d{6,20}|-)$")
+ENROLLMENT_PATTERN = re.compile(
+    r"^([A-Za-z0-9-]{1,16})_[A-Za-z0-9]+_[A-Za-z0-9]+_[12]\.jpg$"
+)
 QUALITY_MESSAGES = {
     "wajah_terlalu_kecil": "Wajah terlalu kecil; ambil foto lebih dekat.",
     "buram": "Foto buram; ulangi dengan kamera stabil.",
@@ -170,6 +174,113 @@ def read_evaluation(path):
     return {**data, "available": True}
 
 
+class RequestError(Exception):
+    def __init__(self, message, status=400):
+        super().__init__(message)
+        self.message = message
+        self.status = status
+
+
+def _cell_text(value):
+    if value is None:
+        return ""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value).strip()
+
+
+def parse_student_sheet(workbook):
+    """Baca daftar mahasiswa dari sheet pertama berkas Excel kelas."""
+    sheet = workbook[workbook.sheetnames[0]]
+    columns = None
+    pending = []
+    next_number = 0
+
+    for values in sheet.iter_rows(values_only=True):
+        cells = [_cell_text(value) for value in values]
+        if columns is None:
+            lowered = [cell.lower() for cell in cells]
+            if any(cell == "nim" for cell in lowered) and any(
+                "nama" in cell for cell in lowered
+            ):
+                nim_col = next(i for i, cell in enumerate(lowered) if cell == "nim")
+                name_col = next(i for i, cell in enumerate(lowered) if "nama" in cell)
+                id_col = next(
+                    (
+                        i
+                        for i, cell in enumerate(lowered)
+                        if cell == "id"
+                        or cell.startswith("id_")
+                        or cell.startswith("id ")
+                    ),
+                    None,
+                )
+                columns = (nim_col, name_col, id_col)
+            continue
+
+        nim_col, name_col, id_col = columns
+        name = cells[name_col] if name_col < len(cells) else ""
+        if not name:
+            continue
+        raw_nim = cells[nim_col] if nim_col < len(cells) else ""
+        nim = re.sub(r"\D", "", raw_nim) or "-"
+        raw_id = ""
+        if id_col is not None and id_col < len(cells):
+            raw_id = cells[id_col].strip().upper()
+        match = re.fullmatch(r"ID-(\d+)", raw_id)
+        if match:
+            next_number = max(next_number, int(match.group(1)))
+        pending.append(
+            {
+                "name": name,
+                "nim": nim,
+                "raw_id": raw_id,
+                "valid": bool(match),
+            }
+        )
+
+    if columns is None:
+        return []
+
+    records = []
+    used_ids = set()
+    for row in pending:
+        candidate = row["raw_id"]
+        assigned = False
+        if not row["valid"] or candidate in used_ids:
+            next_number += 1
+            candidate = f"ID-{next_number}"
+            assigned = True
+        used_ids.add(candidate)
+        records.append(
+            {
+                "id": candidate,
+                "name": row["name"],
+                "nim": row["nim"],
+                "assigned": assigned,
+            }
+        )
+    return records
+
+
+def move_enrollment_dir(config, old_id, new_id):
+    """Pindahkan folder foto saat ID subjek berubah."""
+    source = config.ENROLLMENT_DIR / old_id
+    target = config.ENROLLMENT_DIR / new_id
+    if source == target or not source.exists():
+        return
+    target.mkdir(parents=True, exist_ok=True)
+    for item in list(source.iterdir()):
+        destination = target / item.name
+        if destination.exists():
+            if destination.is_dir():
+                shutil.rmtree(destination, ignore_errors=True)
+            else:
+                destination.unlink(missing_ok=True)
+        shutil.move(str(item), str(destination))
+    shutil.rmtree(source, ignore_errors=True)
+
+
 def create_app(config=Config):
     logging.basicConfig(level=logging.INFO)
     config.ensure_dirs()
@@ -274,6 +385,10 @@ def create_app(config=Config):
     def api_error(message, status=400, **extra):
         return jsonify({"error": message, **extra}), status
 
+    @app.errorhandler(RequestError)
+    def handle_request_error(error):
+        return api_error(error.message, error.status)
+
     # API -------------------------------------------------------------
 
     @app.get("/api/health")
@@ -324,6 +439,15 @@ def create_app(config=Config):
             nim = text_field(payload, "nim", "", 20)
             program = text_field(payload, "program", "Teknik Informatika", 100)
             note = payload.get("note")
+            student_id = payload.get("id")
+            if student_id is not None:
+                if not isinstance(student_id, str):
+                    return api_error("Kode subjek harus berupa teks")
+                student_id = student_id.strip().upper()
+                if not STUDENT_ID_PATTERN.fullmatch(student_id):
+                    return api_error(
+                        "Kode subjek 1-16 karakter: huruf, angka, atau tanda hubung"
+                    )
             if not name or len(name) < 2:
                 return api_error("Nama mahasiswa wajib diisi")
             if not NIM_PATTERN.fullmatch(nim):
@@ -336,60 +460,101 @@ def create_app(config=Config):
             return api_error(str(error))
 
         try:
-            student = database.create_student(name, nim, program, note)
+            student = database.create_student(
+                name, nim, program, note, student_id=student_id or None
+            )
         except INTEGRITY_ERRORS:
-            return api_error("NIM sudah terdaftar", 409)
+            return api_error("ID atau NIM sudah terdaftar", 409)
         return jsonify({"student": serialize_student(student)}), 201
 
-    @app.post("/api/students/<student_id>/enroll")
-    def enroll_student(student_id):
-        require_student(student_id)
-        if pipeline is None:
-            return api_error("Pipeline wajah tidak tersedia", 503)
+    @app.patch("/api/students/<student_id>")
+    def update_student(student_id):
+        current = require_student(student_id)
+        payload = json_body()
+        if not any(key in payload for key in ("id", "name", "nim", "note")):
+            return api_error("Tidak ada perubahan yang dikirim")
 
-        upload = request.files.get("file")
-        if not upload or not upload.filename:
-            return api_error("Berkas foto wajib diunggah")
+        name = current["name"]
+        nim = current["nim"]
+        note = current["note"]
+        new_id = current["id"]
+        try:
+            if "name" in payload:
+                name = text_field(payload, "name", "", 100)
+                if len(name) < 2:
+                    return api_error("Nama mahasiswa wajib diisi")
+            if "nim" in payload:
+                nim = text_field(payload, "nim", "", 20)
+                if not NIM_PATTERN.fullmatch(nim):
+                    return api_error("NIM harus berupa 6-20 digit angka")
+            if "id" in payload:
+                new_id = text_field(payload, "id", "", 16).upper()
+                if not STUDENT_ID_PATTERN.fullmatch(new_id):
+                    return api_error(
+                        "Kode subjek 1-16 karakter: huruf, angka, atau tanda hubung"
+                    )
+            if "note" in payload:
+                raw_note = payload.get("note")
+                if raw_note is not None and not isinstance(raw_note, str):
+                    return api_error("Catatan harus berupa teks")
+                note = (raw_note or "").strip()[:100] or None
+        except ValueError as error:
+            return api_error(str(error))
 
-        filename = upload.filename
-        if "/" in filename or "\\" in filename:
-            return api_error("Nama berkas tidak valid")
-        match = ENROLLMENT_PATTERN.fullmatch(filename)
-        if not match:
-            return api_error(
-                "Nama berkas harus mengikuti pola S01_ekspresi_netral_1.jpg"
+        try:
+            updated = database.update_student(
+                student_id, name, nim, note, new_id=new_id
             )
-        if f"S{match.group(1)}" != student_id:
-            return api_error("Kode subjek pada nama berkas tidak sesuai mahasiswa")
+        except INTEGRITY_ERRORS:
+            return api_error("ID atau NIM sudah dipakai mahasiswa lain", 409)
+        if updated is None:
+            return api_error("Data mahasiswa tidak ditemukan", 404)
+        if new_id != student_id:
+            move_enrollment_dir(config, student_id, new_id)
+        gallery.invalidate()
+        return jsonify({"student": serialize_student(updated)})
+
+    def store_photo(student_id, upload, replace=False):
+        if pipeline is None:
+            raise RequestError("Pipeline wajah tidak tersedia", 503)
+        if not upload or not upload.filename:
+            raise RequestError("Berkas foto wajib diunggah")
 
         raw = upload.read()
         if not raw.startswith(b"\xff\xd8\xff"):
-            return api_error("Berkas harus berupa JPEG yang valid")
+            raise RequestError("Berkas harus berupa JPEG yang valid")
 
         image = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
         if image is None:
-            return api_error("Gambar tidak dapat dibaca")
+            raise RequestError("Gambar tidak dapat dibaca")
         height, width = image.shape[:2]
         if width < 640 or height < 480:
-            return api_error("Resolusi minimal 640 × 480 piksel")
+            raise RequestError("Resolusi minimal 640 × 480 piksel")
 
         faces = pipeline.detect(image)
         if len(faces) != 1:
-            return api_error("Foto enrollment harus memuat tepat satu wajah")
+            raise RequestError("Foto enrollment harus memuat tepat satu wajah")
         quality_ok, reason = pipeline.quality_check(image, faces[0])
         if not quality_ok:
-            return api_error(QUALITY_MESSAGES.get(reason, "Kualitas foto belum memenuhi syarat"))
+            raise RequestError(
+                QUALITY_MESSAGES.get(reason, "Kualitas foto belum memenuhi syarat")
+            )
 
         embedding = pipeline.embedding(image, faces[0])
         if embedding is None:
-            return api_error("Embedding wajah gagal dibuat")
+            raise RequestError("Embedding wajah gagal dibuat")
 
         digest = hashlib.sha256(raw).hexdigest()
-        if database.photo_exists(student_id, digest):
-            return api_error("Foto ini sudah pernah diunggah", 409)
+        if not replace and database.photo_exists(student_id, digest):
+            raise RequestError("Foto ini sudah pernah diunggah", 409)
 
         student_dir = config.ENROLLMENT_DIR / student_id
+        if replace:
+            for relative in database.delete_student_photos(student_id):
+                (config.ENROLLMENT_DIR / relative).unlink(missing_ok=True)
+            shutil.rmtree(student_dir, ignore_errors=True)
         student_dir.mkdir(parents=True, exist_ok=True)
+
         stored_name = f"{uuid.uuid4().hex}.jpg"
         stored_path = student_dir / stored_name
         # Simpan ulang JPEG agar metadata EXIF (termasuk lokasi) tidak tersimpan.
@@ -397,7 +562,7 @@ def create_app(config=Config):
             ".jpg", image, [int(cv2.IMWRITE_JPEG_QUALITY), 92]
         )
         if not encoded_ok:
-            return api_error("Gambar tidak dapat disimpan")
+            raise RequestError("Gambar tidak dapat disimpan")
         stored_path.write_bytes(sanitized.tobytes())
 
         try:
@@ -410,23 +575,195 @@ def create_app(config=Config):
             )
         except INTEGRITY_ERRORS:
             stored_path.unlink(missing_ok=True)
-            return api_error("Foto ini sudah pernah diunggah", 409)
+            raise RequestError("Foto ini sudah pernah diunggah", 409)
         except Exception:
             stored_path.unlink(missing_ok=True)
             raise
 
         gallery.invalidate()
         return (
+            serialize_student(database.get_student(student_id)),
+            photo_id,
+            round(float(faces[0][-1]), 4),
+        )
+
+    @app.post("/api/students/<student_id>/enroll")
+    def enroll_student(student_id):
+        require_student(student_id)
+        upload = request.files.get("file")
+        filename = upload.filename if upload else ""
+        if not filename:
+            return api_error("Berkas foto wajib diunggah")
+        if "/" in filename or "\\" in filename:
+            return api_error("Nama berkas tidak valid")
+        match = ENROLLMENT_PATTERN.fullmatch(filename)
+        if not match:
+            return api_error(
+                "Nama berkas harus mengikuti pola S01_ekspresi_netral_1.jpg "
+                "atau ID-59_ekspresi_netral_1.jpg"
+            )
+        if match.group(1).upper() != student_id.upper():
+            return api_error("Kode subjek pada nama berkas tidak sesuai mahasiswa")
+
+        student, photo_id, face_score = store_photo(student_id, upload)
+        return (
             jsonify(
                 {
-                    "student": serialize_student(database.get_student(student_id)),
-                    "photo": {
-                        "id": photo_id,
-                        "faceScore": round(float(faces[0][-1]), 4),
-                    },
+                    "student": student,
+                    "photo": {"id": photo_id, "faceScore": face_score},
                 }
             ),
             201,
+        )
+
+    @app.post("/api/students/<student_id>/photo")
+    def add_student_photo(student_id):
+        require_student(student_id)
+        student, photo_id, face_score = store_photo(
+            student_id, request.files.get("file")
+        )
+        return (
+            jsonify(
+                {
+                    "student": student,
+                    "photo": {"id": photo_id, "faceScore": face_score},
+                }
+            ),
+            201,
+        )
+
+    @app.put("/api/students/<student_id>/photo")
+    def replace_student_photo(student_id):
+        require_student(student_id)
+        student, photo_id, face_score = store_photo(
+            student_id, request.files.get("file"), replace=True
+        )
+        return jsonify(
+            {
+                "student": student,
+                "photo": {"id": photo_id, "faceScore": face_score},
+            }
+        )
+
+    @app.post("/api/students/import")
+    def import_students():
+        upload = request.files.get("file")
+        if not upload or not upload.filename:
+            return api_error("Berkas Excel wajib diunggah")
+        if not upload.filename.lower().endswith((".xlsx", ".xlsm")):
+            return api_error("Berkas harus berformat Excel (.xlsx)")
+
+        try:
+            from openpyxl import load_workbook
+        except ImportError:
+            return api_error(
+                "openpyxl belum terpasang; jalankan pip install -r requirements.txt",
+                503,
+            )
+
+        try:
+            workbook = load_workbook(
+                io.BytesIO(upload.read()), data_only=True, read_only=True
+            )
+        except Exception:
+            return api_error("Berkas Excel tidak dapat dibaca")
+
+        try:
+            records = parse_student_sheet(workbook)
+        finally:
+            workbook.close()
+        if not records:
+            return api_error("Tidak ada baris mahasiswa pada berkas Excel")
+
+        existing = database.list_students()
+        by_nim = {
+            row["nim"]: row for row in existing if row["nim"] and row["nim"] != "-"
+        }
+        by_id = {row["id"]: row for row in existing}
+
+        matched_ids = set()
+        plan = []
+        for record in records:
+            current = by_nim.get(record["nim"]) if record["nim"] != "-" else None
+            if current is None:
+                current = by_id.get(record["id"])
+            if current is not None and current["id"] in matched_ids:
+                current = None
+            if current is not None:
+                matched_ids.add(current["id"])
+            plan.append((record, current))
+
+        removed = 0
+        for row in existing:
+            if row["id"] in matched_ids:
+                continue
+            database.delete_student(row["id"])
+            shutil.rmtree(config.ENROLLMENT_DIR / row["id"], ignore_errors=True)
+            removed += 1
+
+        # ID sementara mencegah bentrok saat dua mahasiswa bertukar kode subjek.
+        for index, (_, current) in enumerate(plan):
+            if current is None or current["id"] == plan[index][0]["id"]:
+                continue
+            temp_id = f"TMP-{uuid.uuid4().hex[:8]}"
+            updated = database.update_student(
+                current["id"],
+                current["name"],
+                current["nim"],
+                current["note"],
+                new_id=temp_id,
+            )
+            if updated is not None:
+                move_enrollment_dir(config, current["id"], temp_id)
+                current["id"] = temp_id
+
+        created = 0
+        updated_count = 0
+        errors = []
+        for record, current in plan:
+            try:
+                if current is None:
+                    database.create_student(
+                        record["name"],
+                        record["nim"],
+                        "Teknik Informatika",
+                        None,
+                        student_id=record["id"],
+                    )
+                    created += 1
+                else:
+                    database.update_student(
+                        current["id"],
+                        record["name"],
+                        record["nim"],
+                        current["note"],
+                        new_id=record["id"],
+                    )
+                    if current["id"] != record["id"]:
+                        move_enrollment_dir(config, current["id"], record["id"])
+                    updated_count += 1
+            except INTEGRITY_ERRORS as error:
+                errors.append(f"{record['name']}: {error}")
+
+        gallery.invalidate()
+        return jsonify(
+            {
+                "students": [
+                    serialize_student(row) for row in database.list_students()
+                ],
+                "summary": {
+                    "created": created,
+                    "updated": updated_count,
+                    "removed": removed,
+                    "total": len(records),
+                    "errors": errors,
+                    "assigned": [
+                        {"name": record["name"], "id": record["id"]}
+                        for record in records
+                        if record["assigned"]
+                    ],
+                },
+            }
         )
 
     @app.get("/api/sessions")

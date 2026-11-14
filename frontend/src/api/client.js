@@ -76,10 +76,18 @@ export async function correctAttendance(sessionId, studentId, status) {
   return data.attendance
 }
 
-export async function createStudent({ name, nim }) {
+export async function createStudent({ id, name, nim }) {
   const data = await request('/students', {
     method: 'POST',
-    body: { name, nim },
+    body: id ? { id, name, nim } : { name, nim },
+  })
+  return data.student
+}
+
+export async function updateStudent(studentId, { id, name, nim }) {
+  const data = await request(`/students/${encodeURIComponent(studentId)}`, {
+    method: 'PATCH',
+    body: { id, name, nim },
   })
   return data.student
 }
@@ -92,6 +100,32 @@ export async function enrollPhoto(studentId, file) {
     body: form,
   })
   return data.student
+}
+
+export async function uploadStudentPhoto(studentId, file) {
+  const form = new FormData()
+  form.append('file', file)
+  const data = await request(
+    `/students/${encodeURIComponent(studentId)}/photo`,
+    { method: 'POST', body: form },
+  )
+  return data.student
+}
+
+export async function replaceStudentPhoto(studentId, file) {
+  const form = new FormData()
+  form.append('file', file)
+  const data = await request(
+    `/students/${encodeURIComponent(studentId)}/photo`,
+    { method: 'PUT', body: form },
+  )
+  return data.student
+}
+
+export function importStudents(file) {
+  const form = new FormData()
+  form.append('file', file)
+  return request('/students/import', { method: 'POST', body: form })
 }
 
 export function fetchCameras() {

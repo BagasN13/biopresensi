@@ -1,3 +1,4 @@
+import re
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -86,6 +87,14 @@ def initials(name):
     return "".join(part[0].upper() for part in parts[:2])
 
 
+def student_sort_key(student_id):
+    """Urutan alami: ``ID-2`` sebelum ``ID-10`` dan ``S9`` sebelum ``S10``."""
+    match = re.fullmatch(r"([A-Za-z]+)-?(\d+)", student_id or "")
+    if match:
+        return (match.group(1).upper(), int(match.group(2)))
+    return ((student_id or "").upper(), 0)
+
+
 class Database:
     def __init__(self, path):
         self.path = Path(path)
@@ -129,7 +138,7 @@ class Database:
                 "FROM students s LEFT JOIN photos p ON p.student_id = s.id "
                 "GROUP BY s.id ORDER BY s.id"
             ).fetchall()
-        return [dict(row) for row in rows]
+        return sorted((dict(row) for row in rows), key=lambda row: student_sort_key(row["id"]))
 
     def get_student(self, student_id):
         with self.connect() as connection:
@@ -142,22 +151,69 @@ class Database:
             ).fetchone()
         return dict(row) if row else None
 
-    def create_student(self, name, nim, program="Teknik Informatika", note=None):
+    def create_student(
+        self, name, nim, program="Teknik Informatika", note=None, student_id=None
+    ):
         with self.connect() as connection:
-            rows = connection.execute("SELECT id FROM students").fetchall()
-            numbers = []
-            for row in rows:
-                try:
-                    numbers.append(int(row["id"][1:]))
-                except (TypeError, ValueError):
-                    continue
-            student_id = f"S{max(numbers, default=0) + 1:02d}"
+            if student_id is None:
+                rows = connection.execute("SELECT id FROM students").fetchall()
+                numbers = [
+                    int(match.group(1))
+                    for row in rows
+                    if (match := re.fullmatch(r"S(\d+)", row["id"] or ""))
+                ]
+                student_id = f"S{max(numbers, default=0) + 1:02d}"
             connection.execute(
                 "INSERT INTO students (id, name, nim, program, note, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
                 (student_id, name, nim, program, note, iso(now_local())),
             )
         return self.get_student(student_id)
+
+    def update_student(self, student_id, name, nim, note=None, new_id=None):
+        """Perbarui data mahasiswa; pindahkan juga relasi bila ID berubah."""
+        target = new_id or student_id
+        with self.connect() as connection:
+            existing = connection.execute(
+                "SELECT id FROM students WHERE id = ?", (student_id,)
+            ).fetchone()
+            if existing is None:
+                return None
+            # SQLite tidak memiliki ON UPDATE CASCADE pada skema lama; tunda
+            # pemeriksaan FK sampai semua baris anak ikut diperbarui.
+            connection.execute("PRAGMA defer_foreign_keys = ON")
+            if target != student_id:
+                connection.execute(
+                    "UPDATE photos SET student_id = ? WHERE student_id = ?",
+                    (target, student_id),
+                )
+                connection.execute(
+                    "UPDATE attendance SET student_id = ? WHERE student_id = ?",
+                    (target, student_id),
+                )
+            connection.execute(
+                "UPDATE students SET id = ?, name = ?, nim = ?, note = ? WHERE id = ?",
+                (target, name, nim, note, student_id),
+            )
+            if target != student_id:
+                connection.execute(
+                    "UPDATE photos SET filename = ? || substr(filename, length(?) + 1) "
+                    "WHERE student_id = ?",
+                    (target, student_id, target),
+                )
+        return self.get_student(target)
+
+    def delete_student(self, student_id):
+        with self.connect() as connection:
+            connection.execute("DELETE FROM students WHERE id = ?", (student_id,))
+
+    def delete_student_photos(self, student_id):
+        with self.connect() as connection:
+            rows = connection.execute(
+                "SELECT filename FROM photos WHERE student_id = ?", (student_id,)
+            ).fetchall()
+            connection.execute("DELETE FROM photos WHERE student_id = ?", (student_id,))
+        return [row["filename"] for row in rows]
 
     # Sessions ---------------------------------------------------------
 

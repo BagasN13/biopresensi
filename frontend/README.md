@@ -56,7 +56,8 @@ npm.cmd audit
   beserta kotak/label dari backend, dropdown kamera hasil pemindaian backend,
   statistik kehadiran, dan log presensi.
 - **Data Mahasiswa & Enrollment** — pencarian, filter, detail, tambah mahasiswa,
-  validasi nama berkas dan resolusi, unggah foto sungguhan ke backend.
+  edit ID/nama/NIM/foto, impor daftar kelas dari Excel, validasi resolusi, unggah
+  foto sungguhan ke backend.
 - **Rekap & Koreksi Dosen** — rekap per sesi, koreksi Hadir/Tidak Hadir, ekspor CSV
   dari backend.
 - **Laporan Evaluasi Model** — metrik Rank-1/FAR/FRR/EER, per kondisi, dan ablation

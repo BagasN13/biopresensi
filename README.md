@@ -55,7 +55,7 @@ Tabel yang dibuat:
 
 | Tabel | Isi |
 | --- | --- |
-| `students` | 10 mahasiswa seed; id subjek `S01`–`S10`, NIM, program, catatan |
+| `students` | data mahasiswa; id subjek `S01`/`ID-59` (maks. 16 karakter), NIM, program, catatan |
 | `photos` | satu baris per foto enrollment (nama berkas + SHA-256 unik per mahasiswa) |
 | `embeddings` | vektor SFace 128-D per foto (`BLOB`, 512 byte) |
 | `sessions` | sesi kuliah; `end_at IS NULL` = sesi berjalan |
@@ -65,6 +65,9 @@ Tabel yang dibuat:
 Migrasi SQL ada di `backend/migrations/`. Untuk kembali memakai SQLite tanpa
 server, set `DB_ENGINE=sqlite` di `backend/.env`. Data SQLite lama tidak
 disalin otomatis; MySQL akan mengisi 10 mahasiswa seed saat pertama dibuat.
+Daftar kelas dari Excel dapat dimuat lewat tombol **Impor Excel** di halaman
+Data Mahasiswa; impor menyinkronkan berdasarkan NIM sehingga foto yang sudah
+diunggah tetap tersimpan.
 
 Mode pengembangan (hot reload):
 
@@ -82,9 +85,11 @@ Buka `http://127.0.0.1:5173` (Vite memproksi `/api` ke Flask).
 ## Alur demo
 
 1. Buka **Live Session & Scan**, pilih kamera, lalu tekan **Buka Kembali Sesi**.
-2. Masuk ke **Data Mahasiswa & Enrollment**, pilih mahasiswa, unggah foto JPEG
-   minimal 640×480 dengan nama `S01_ekspresi_netral_1.jpg` (kode subjek harus
-   cocok). Foto harus memuat tepat satu wajah dan cukup terang/tajam.
+2. Masuk ke **Data Mahasiswa & Enrollment**. Tombol **Impor Excel** memuat daftar
+   kelas dari berkas `.xlsx` (kolom NIM, Nama Mahasiswa, ID Sesi). Tombol **Edit**
+   pada kartu detail mengganti ID, nama, NIM, dan foto. Foto enrollment juga bisa
+   diunggah lewat area drop dengan nama berkas bebas; foto harus memuat tepat satu
+   wajah dan cukup terang/tajam.
 3. Kembali ke **Live Session & Scan**. Saat wajah terdaftar terlihat kamera,
    backend mencatat kehadiran `Otomatis` dan log diperbarui tiap 2 detik.
 4. **Rekap & Koreksi Dosen** untuk koreksi manual dan ekspor CSV.
@@ -94,7 +99,7 @@ Buka `http://127.0.0.1:5173` (Vite memproksi `/api` ke Flask).
 
 ```
 backend/            Flask API, kamera, pipeline wajah, SQLite/MySQL, evaluasi
-backend/migrations/  Skema SQL MySQL (001_init.sql)
+backend/migrations/  Skema SQL MySQL (001_init.sql, 002_student_id_len.sql)
 frontend/           React + Vite
 run.bat             Menjalankan seluruh aplikasi
 ```

@@ -1460,6 +1460,47 @@ a {
   text-transform: none;
 }
 
+.card-head__actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.import-report {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 16px;
+  margin: 0 24px;
+  padding: 12px 16px;
+  font: 400 13px/18px var(--font-sans);
+}
+
+.import-report__head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+}
+
+.import-report__detail {
+  color: var(--on-surface-variant);
+}
+
+.import-report__detail--error {
+  color: var(--error);
+}
+
+.import-report .chip-btn {
+  margin-left: auto;
+}
+
+.field__file {
+  font: 400 13px/18px var(--font-sans);
+  color: var(--on-surface-variant);
+  padding: 6px 0;
+}
+
 .detail-person {
   display: flex;
   align-items: center;

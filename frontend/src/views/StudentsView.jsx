@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import EnrollModal from '../components/EnrollModal'
+import StudentEditModal from '../components/StudentEditModal'
 import Icon from '../components/Icon'
 import { downloadCsv } from '../utils/csv'
 
-const FILE_PATTERN = /^S\d{2}_[a-z]+_[a-z]+_[1-2]\.jpg$/
 const MIN_WIDTH = 640
 const MIN_HEIGHT = 480
 const COMPLETE_PHOTOS = 28
@@ -28,14 +28,21 @@ export default function StudentsView({
   students,
   reserveSubjects,
   onAddStudent,
+  onUpdateStudent,
   onEnrollPhoto,
+  onReplacePhoto,
+  onImportStudents,
 }) {
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState('all')
   const [selectedId, setSelectedId] = useState(students[0]?.id ?? '')
   const [showReserve, setShowReserve] = useState(false)
   const [modalOpen, setModalOpen] = useState(false)
+  const [editOpen, setEditOpen] = useState(false)
   const [fileReport, setFileReport] = useState(null)
+  const [importReport, setImportReport] = useState(null)
+  const [importing, setImporting] = useState(false)
+  const importInputRef = useRef(null)
 
   useEffect(() => {
     if (!students.some((student) => student.id === selectedId)) {
@@ -55,10 +62,10 @@ export default function StudentsView({
   const averagePhotos = students.length ? Math.round(totalPhotos / students.length) : 0
 
   const nextCode = useMemo(() => {
-    const max = students.reduce(
-      (highest, student) => Math.max(highest, Number(student.id.slice(1)) || 0),
-      0,
-    )
+    const max = students.reduce((highest, student) => {
+      const match = /^S(\d+)$/.exec(student.id)
+      return match ? Math.max(highest, Number(match[1])) : highest
+    }, 0)
     return `S${String(max + 1).padStart(2, '0')}`
   }, [students])
 
@@ -86,6 +93,44 @@ export default function StudentsView({
     return student
   }
 
+  async function handleEditSubmit(payload) {
+    const { photo, ...fields } = payload
+    const student = await onUpdateStudent(selected.id, fields)
+    if (photo) {
+      await onReplacePhoto(student.id, photo)
+    }
+    setSelectedId(student.id)
+    setQuery('')
+    setFilter('all')
+    return student
+  }
+
+  async function handleImport(file) {
+    if (!file) return
+    if (!/\.(xlsx|xlsm)$/i.test(file.name)) {
+      setImportReport({ error: 'Berkas harus berformat Excel (.xlsx).' })
+      return
+    }
+    setImporting(true)
+    setImportReport(null)
+    try {
+      const summary = await onImportStudents(file)
+      setImportReport(summary)
+      setQuery('')
+      setFilter('all')
+    } catch (error) {
+      setImportReport({ error: error.message || 'Impor gagal.' })
+    } finally {
+      setImporting(false)
+    }
+  }
+
+  function handleImportInput(event) {
+    const file = event.target.files?.[0]
+    event.target.value = ''
+    handleImport(file)
+  }
+
   async function handleFile(file) {
     if (!file || !selected) return
     const studentId = selected.id
@@ -95,24 +140,6 @@ export default function StudentsView({
         name: file.name,
         valid: false,
         message: 'Berkas harus berformat JPG/JPEG.',
-      })
-      return
-    }
-
-    if (!FILE_PATTERN.test(file.name)) {
-      setFileReport({
-        name: file.name,
-        valid: false,
-        message: 'Nama berkas harus mengikuti pola ^S[0-9]{2}_[a-z]+_[a-z]+_[1-2]\\.jpg',
-      })
-      return
-    }
-
-    if (!file.name.startsWith(`${studentId}_`)) {
-      setFileReport({
-        name: file.name,
-        valid: false,
-        message: `Kode subjek pada nama berkas harus ${studentId}.`,
       })
       return
     }
@@ -202,6 +229,22 @@ export default function StudentsView({
             </p>
           </div>
           <div className="command-strip__actions">
+            <input
+              ref={importInputRef}
+              type="file"
+              accept=".xlsx,.xlsm"
+              className="sr-only"
+              onChange={handleImportInput}
+            />
+            <button
+              type="button"
+              className="btn btn--surface"
+              onClick={() => importInputRef.current?.click()}
+              disabled={importing}
+            >
+              <Icon name="upload_file" size={18} />
+              {importing ? 'Mengimpor…' : 'Impor Excel'}
+            </button>
             <button type="button" className="btn btn--surface" onClick={exportStudents}>
               <Icon name="download" size={18} />
               Ekspor Data
@@ -217,6 +260,40 @@ export default function StudentsView({
           </div>
         </div>
       </section>
+
+      {importReport ? (
+        <div className="card card--border import-report">
+          <span className="import-report__head">
+            <Icon
+              name={importReport.error ? 'error' : 'check_circle'}
+              size={18}
+            />
+            {importReport.error
+              ? importReport.error
+              : `Impor selesai: ${importReport.total} baris · ${importReport.created} baru · ${importReport.updated} diperbarui · ${importReport.removed} dihapus`}
+          </span>
+          {importReport.assigned?.length ? (
+            <span className="import-report__detail">
+              ID otomatis:{' '}
+              {importReport.assigned
+                .map((item) => `${item.name} (${item.id})`)
+                .join(', ')}
+            </span>
+          ) : null}
+          {importReport.errors?.length ? (
+            <span className="import-report__detail import-report__detail--error">
+              {importReport.errors.join(' · ')}
+            </span>
+          ) : null}
+          <button
+            type="button"
+            className="chip-btn"
+            onClick={() => setImportReport(null)}
+          >
+            Tutup
+          </button>
+        </div>
+      ) : null}
 
       <div className="metrics">
         <div className="card metric">
@@ -411,7 +488,19 @@ export default function StudentsView({
                   <Icon name="badge" size={18} />
                   Detail Mahasiswa
                 </span>
-                <span className="badge badge--dark">TERDAFTAR</span>
+                <span className="card-head__actions">
+                  {selected ? (
+                    <button
+                      type="button"
+                      className="btn btn--surface btn--sm"
+                      onClick={() => setEditOpen(true)}
+                    >
+                      <Icon name="edit" size={16} />
+                      Edit
+                    </button>
+                  ) : null}
+                  <span className="badge badge--dark">TERDAFTAR</span>
+                </span>
               </div>
 
               {selected ? (
@@ -466,8 +555,7 @@ export default function StudentsView({
                       Tarik &amp; Lepaskan Berkas Foto Di Sini
                     </span>
                     <span className="dropzone__hint">
-                      JPEG min. 640×480, maks. 5 MB · nama berkas:{' '}
-                      {selected.id}_ekspresi_netral_1.jpg
+                      JPEG min. 640×480, maks. 5 MB · nama berkas bebas
                     </span>
                     <span className="dropzone__button">Pilih File dari Komputer</span>
                   </label>
@@ -515,6 +603,15 @@ export default function StudentsView({
           existingNims={students.map((student) => student.nim)}
           onClose={() => setModalOpen(false)}
           onSubmit={handleEnroll}
+        />
+      ) : null}
+
+      {editOpen && selected ? (
+        <StudentEditModal
+          student={selected}
+          students={students}
+          onClose={() => setEditOpen(false)}
+          onSubmit={handleEditSubmit}
         />
       ) : null}
     </div>

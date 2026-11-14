@@ -29,8 +29,8 @@ export default function EnrollModal({ nextCode, existingNims, onClose, onSubmit 
       setError('Nama wajib diisi.')
       return
     }
-    if (!/^\d{6,20}$/.test(trimmedNim)) {
-      setError('NIM harus 6-20 digit angka.')
+    if (!/^(?:\d{6,20}|-)$/.test(trimmedNim)) {
+      setError('NIM harus 6-20 digit angka, atau "-" bila belum ada.')
       return
     }
     if (existingNims.includes(trimmedNim)) {
@@ -88,7 +88,9 @@ export default function EnrollModal({ nextCode, existingNims, onClose, onSubmit 
             <input
               className="field__input"
               value={nim}
-              onChange={(event) => setNim(event.target.value.replace(/\D/g, '').slice(0, 20))}
+              onChange={(event) =>
+                setNim(event.target.value.replace(/[^\d-]/g, '').slice(0, 20))
+              }
               inputMode="numeric"
               autoComplete="off"
             />

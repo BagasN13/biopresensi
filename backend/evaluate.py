@@ -18,7 +18,9 @@ import numpy as np
 from config import Config
 from face_pipeline import FacePipeline
 
-FILE_PATTERN = re.compile(r"^(S\d{2})_([a-z]+)_([a-z]+)_([12])\.jpg$")
+FILE_PATTERN = re.compile(
+    r"^([A-Za-z0-9-]{1,16})_([a-z]+)_([a-z]+)_([12])\.jpg$"
+)
 
 
 def normalize(vector):
