@@ -207,6 +207,17 @@ class Database:
         with self.connect() as connection:
             connection.execute("DELETE FROM students WHERE id = ?", (student_id,))
 
+    def delete_photo(self, photo_id):
+        """Hapus satu foto enrollment (embedding ikut lewat FK CASCADE)."""
+        with self.connect() as connection:
+            row = connection.execute(
+                "SELECT filename FROM photos WHERE id = ?", (photo_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            connection.execute("DELETE FROM photos WHERE id = ?", (photo_id,))
+            return row["filename"]
+
     def delete_student_photos(self, student_id):
         with self.connect() as connection:
             rows = connection.execute(

@@ -337,6 +337,96 @@ class ApiTestCase(unittest.TestCase):
         self.assertEqual(summary["updated"], 3)
         self.assertEqual(len(again.get_json()["students"]), 3)
 
+    def _photo_bytes(self, shade=180):
+        image = np.full((480, 640, 3), shade, dtype=np.uint8)
+        ok, encoded = cv2.imencode(".jpg", image)
+        self.assertTrue(ok)
+        return encoded.tobytes()
+
+    def _stub_pipeline(self, faces):
+        pipeline = self.app.extensions["biopresensi"]["pipeline"]
+        vector = np.ones(128, dtype=np.float32) / np.sqrt(128)
+        return patch.object(pipeline, "detect", return_value=faces), patch.object(
+            pipeline, "quality_check", return_value=(True, "ok")
+        ), patch.object(pipeline, "embedding", return_value=vector)
+
+    def _one_face(self):
+        face = np.zeros((1, 15), dtype=np.float32)
+        face[0, :4] = [100, 100, 200, 200]
+        face[0, -1] = 0.99
+        return face
+
+    def test_photo_validate_endpoint_reports_faces_without_saving(self):
+        raw = self._photo_bytes()
+        detect, quality, embedding = self._stub_pipeline(self._one_face())
+        with detect, quality, embedding:
+            ok = self.client.post(
+                "/api/students/S01/photos/validate",
+                data={"file": (io.BytesIO(raw), "sampel.jpg")},
+                content_type="multipart/form-data",
+            )
+        self.assertEqual(ok.status_code, 200)
+        body = ok.get_json()
+        self.assertTrue(body["valid"])
+        self.assertEqual(body["kind"], "valid")
+        self.assertEqual(body["faces"], 1)
+        self.assertEqual(self.db.get_student("S01")["photos"], 0)
+
+        empty = np.zeros((0, 15), dtype=np.float32)
+        detect, quality, embedding = self._stub_pipeline(empty)
+        with detect, quality, embedding:
+            bad = self.client.post(
+                "/api/students/S01/photos/validate",
+                data={"file": (io.BytesIO(raw), "sampel.jpg")},
+                content_type="multipart/form-data",
+            )
+        self.assertEqual(bad.status_code, 200)
+        self.assertFalse(bad.get_json()["valid"])
+        self.assertEqual(bad.get_json()["kind"], "no_face")
+
+    def test_enrollment_batch_saves_all_and_rejects_duplicates(self):
+        first, second = self._photo_bytes(180), self._photo_bytes(90)
+        detect, quality, embedding = self._stub_pipeline(self._one_face())
+        with detect, quality, embedding:
+            saved = self.client.post(
+                "/api/students/S01/photos/batch",
+                data={
+                    "files": [
+                        (io.BytesIO(first), "satu.jpg"),
+                        (io.BytesIO(second), "dua.jpg"),
+                    ]
+                },
+                content_type="multipart/form-data",
+            )
+        self.assertEqual(saved.status_code, 201, saved.get_json())
+        self.assertEqual(saved.get_json()["saved"], 2)
+        self.assertEqual(saved.get_json()["student"]["photos"], 2)
+        self.assertEqual(len(list((Path(self.tmp.name) / "enrollments" / "S01").glob("*.jpg"))), 2)
+
+        # Duplikat di dalam batch dan terhadap database ditolak; tidak ada yang disimpan.
+        detect, quality, embedding = self._stub_pipeline(self._one_face())
+        with detect, quality, embedding:
+            dup_batch = self.client.post(
+                "/api/students/S01/photos/batch",
+                data={
+                    "files": [
+                        (io.BytesIO(self._photo_bytes(40)), "tiga.jpg"),
+                        (io.BytesIO(self._photo_bytes(40)), "tiga-lagi.jpg"),
+                    ]
+                },
+                content_type="multipart/form-data",
+            )
+            dup_db = self.client.post(
+                "/api/students/S01/photos/batch",
+                data={"files": [(io.BytesIO(first), "satu-ulang.jpg")]},
+                content_type="multipart/form-data",
+            )
+        self.assertEqual(dup_batch.status_code, 400)
+        self.assertEqual(dup_batch.get_json()["results"][1]["kind"], "duplicate")
+        self.assertEqual(dup_db.status_code, 400)
+        self.assertEqual(dup_db.get_json()["results"][0]["kind"], "duplicate")
+        self.assertEqual(self.db.get_student("S01")["photos"], 2)
+
     def test_evaluation_endpoint_without_report(self):
         response = self.client.get("/api/evaluation")
         self.assertEqual(response.status_code, 200)

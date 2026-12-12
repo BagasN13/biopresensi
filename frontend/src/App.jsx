@@ -267,6 +267,26 @@ export default function App() {
     return student
   }, [])
 
+  const handleValidatePhoto = useCallback(async (studentId, file) => {
+    return api.validateStudentPhoto(studentId, file)
+  }, [])
+
+  const handleEnrollPhotos = useCallback(async (studentId, files) => {
+    const data = await api.enrollStudentPhotos(studentId, files)
+    const student = data.student
+    setDb((previous) =>
+      previous
+        ? {
+            ...previous,
+            students: previous.students.map((item) =>
+              item.id === student.id ? { ...item, ...student } : item,
+            ),
+          }
+        : previous,
+    )
+    return data
+  }, [])
+
   const handleReplacePhoto = useCallback(async (studentId, file) => {
     const student = await api.replaceStudentPhoto(studentId, file)
     setDb((previous) =>
@@ -399,6 +419,8 @@ export default function App() {
             onAddStudent={handleAddStudent}
             onUpdateStudent={handleUpdateStudent}
             onEnrollPhoto={handleEnrollPhoto}
+            onValidatePhoto={handleValidatePhoto}
+            onEnrollPhotos={handleEnrollPhotos}
             onReplacePhoto={handleReplacePhoto}
             onImportStudents={handleImportStudents}
           />

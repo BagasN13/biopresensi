@@ -1,36 +1,20 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import EnrollModal from '../components/EnrollModal'
+import SamplePhotoUploader from '../components/SamplePhotoUploader'
 import StudentEditModal from '../components/StudentEditModal'
 import Icon from '../components/Icon'
 import { downloadCsv } from '../utils/csv'
 
-const MIN_WIDTH = 640
-const MIN_HEIGHT = 480
 const COMPLETE_PHOTOS = 28
 const PAGE_SIZE = 8
-
-function readImageSize(file) {
-  return new Promise((resolve, reject) => {
-    const url = URL.createObjectURL(file)
-    const image = new Image()
-    image.onload = () => {
-      URL.revokeObjectURL(url)
-      resolve({ width: image.naturalWidth, height: image.naturalHeight })
-    }
-    image.onerror = () => {
-      URL.revokeObjectURL(url)
-      reject(new Error('unreadable'))
-    }
-    image.src = url
-  })
-}
 
 export default function StudentsView({
   students,
   reserveSubjects,
   onAddStudent,
   onUpdateStudent,
-  onEnrollPhoto,
+  onValidatePhoto,
+  onEnrollPhotos,
   onReplacePhoto,
   onImportStudents,
 }) {
@@ -40,7 +24,6 @@ export default function StudentsView({
   const [showReserve, setShowReserve] = useState(false)
   const [modalOpen, setModalOpen] = useState(false)
   const [editOpen, setEditOpen] = useState(false)
-  const [fileReport, setFileReport] = useState(null)
   const [importReport, setImportReport] = useState(null)
   const [importing, setImporting] = useState(false)
   const [page, setPage] = useState(1)
@@ -51,10 +34,6 @@ export default function StudentsView({
       setSelectedId(students[0]?.id ?? '')
     }
   }, [students, selectedId])
-
-  useEffect(() => {
-    setFileReport(null)
-  }, [selectedId])
 
   const completeCount = students.filter((student) => student.photos >= COMPLETE_PHOTOS).length
   const totalPhotos = students.reduce((sum, student) => sum + student.photos, 0)
@@ -154,76 +133,6 @@ export default function StudentsView({
     const file = event.target.files?.[0]
     event.target.value = ''
     handleImport(file)
-  }
-
-  async function handleFile(file) {
-    if (!file || !selected) return
-    const studentId = selected.id
-
-    if (!/^image\/jpeg$/.test(file.type)) {
-      setFileReport({
-        name: file.name,
-        valid: false,
-        message: 'Berkas harus berformat JPG/JPEG.',
-      })
-      return
-    }
-
-    if (file.size > 5 * 1024 * 1024) {
-      setFileReport({
-        name: file.name,
-        valid: false,
-        message: 'Ukuran berkas maksimal 5 MB.',
-      })
-      return
-    }
-
-    let size
-    try {
-      size = await readImageSize(file)
-    } catch {
-      setFileReport({
-        name: file.name,
-        valid: false,
-        message: 'Berkas gambar tidak dapat dibaca.',
-      })
-      return
-    }
-
-    if (size.width < MIN_WIDTH || size.height < MIN_HEIGHT) {
-      setFileReport({
-        name: file.name,
-        valid: false,
-        message: `Resolusi minimal ${MIN_WIDTH}×${MIN_HEIGHT} piksel. Berkas ini ${size.width}×${size.height}.`,
-      })
-      return
-    }
-
-    try {
-      const student = await onEnrollPhoto(studentId, file)
-      setFileReport({
-        name: file.name,
-        valid: true,
-        message: `Tersimpan. ${student.photos} sampel enrollment untuk ${studentId}.`,
-      })
-    } catch (error) {
-      setFileReport({
-        name: file.name,
-        valid: false,
-        message: error.message || 'Foto gagal diunggah ke server.',
-      })
-    }
-  }
-
-  function handleFileInput(event) {
-    const file = event.target.files?.[0]
-    event.target.value = ''
-    handleFile(file)
-  }
-
-  function handleDrop(event) {
-    event.preventDefault()
-    handleFile(event.dataTransfer.files?.[0])
   }
 
   function exportStudents() {
@@ -583,74 +492,11 @@ export default function StudentsView({
               )}
             </div>
 
-            <div className="card card--border upload-card">
-              <div className="card-head">
-                <span className="card-head__title card-head__title--lg">
-                  <Icon name="cloud_upload" size={18} />
-                  Unggah Sampel Foto Mahasiswa
-                </span>
-              </div>
-
-              {selected ? (
-                <>
-                  <label
-                    className="dropzone"
-                    onDragOver={(event) => event.preventDefault()}
-                    onDrop={handleDrop}
-                  >
-                    <input
-                      type="file"
-                      accept=".jpg,image/jpeg"
-                      className="sr-only"
-                      onChange={handleFileInput}
-                    />
-                    <Icon
-                      name="add_photo_alternate"
-                      size={32}
-                      className="dropzone__icon"
-                    />
-                    <span className="dropzone__title">
-                      Tarik &amp; Lepaskan Berkas Foto Di Sini
-                    </span>
-                    <span className="dropzone__hint">
-                      JPEG min. 640×480, maks. 5 MB · nama berkas bebas
-                    </span>
-                    <span className="dropzone__button">Pilih File dari Komputer</span>
-                  </label>
-
-                  <div className="upload-foot">
-                    <span>
-                      Model otomatis memverifikasi landmark wajah &amp; bounding box YuNet
-                    </span>
-                    <span className="upload-foot__ok">Validasi Aktif</span>
-                  </div>
-
-                  {fileReport ? (
-                    <div className="file-report">
-                      <span className="file-report__name">{fileReport.name}</span>
-                      <span
-                        className={`validate-badge ${
-                          fileReport.valid
-                            ? 'validate-badge--valid'
-                            : 'validate-badge--invalid'
-                        }`}
-                      >
-                        <Icon
-                          name={fileReport.valid ? 'check_circle' : 'cancel'}
-                          size={16}
-                        />
-                        {fileReport.valid ? 'VALID' : 'INVALID'}
-                      </span>
-                      <span className="file-report__msg">{fileReport.message}</span>
-                    </div>
-                  ) : null}
-                </>
-              ) : (
-                <p className="empty-note">
-                  Pilih mahasiswa terlebih dahulu untuk mengunggah sampel.
-                </p>
-              )}
-            </div>
+            <SamplePhotoUploader
+              student={selected}
+              onValidatePhoto={onValidatePhoto}
+              onEnrollPhotos={onEnrollPhotos}
+            />
           </section>
         </div>
       </div>

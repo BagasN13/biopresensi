@@ -192,6 +192,19 @@ class MySqlDatabase:
             with connection.cursor() as cursor:
                 cursor.execute("DELETE FROM students WHERE id = %s", (student_id,))
 
+    def delete_photo(self, photo_id):
+        """Hapus satu foto enrollment (embedding ikut lewat FK CASCADE)."""
+        with self.connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT filename FROM photos WHERE id = %s", (photo_id,)
+                )
+                row = cursor.fetchone()
+                if row is None:
+                    return None
+                cursor.execute("DELETE FROM photos WHERE id = %s", (photo_id,))
+                return row["filename"]
+
     def delete_student_photos(self, student_id):
         with self.connect() as connection:
             with connection.cursor() as cursor:

@@ -26,14 +26,16 @@ async function request(path, { method = 'GET', body, headers } = {}) {
 
   if (!response.ok) {
     let message = `Permintaan gagal (${response.status}).`
+    let data = null
     try {
-      const data = await response.json()
+      data = await response.json()
       if (data?.error) message = data.error
     } catch {
       // Respons bukan JSON; pakai pesan bawaan.
     }
     const error = new Error(message)
     error.status = response.status
+    error.data = data
     throw error
   }
 
@@ -110,6 +112,24 @@ export async function uploadStudentPhoto(studentId, file) {
     { method: 'POST', body: form },
   )
   return data.student
+}
+
+export async function validateStudentPhoto(studentId, file) {
+  const form = new FormData()
+  form.append('file', file)
+  return request(`/students/${encodeURIComponent(studentId)}/photos/validate`, {
+    method: 'POST',
+    body: form,
+  })
+}
+
+export async function enrollStudentPhotos(studentId, files) {
+  const form = new FormData()
+  for (const file of files) form.append('files', file)
+  return request(`/students/${encodeURIComponent(studentId)}/photos/batch`, {
+    method: 'POST',
+    body: form,
+  })
 }
 
 export async function replaceStudentPhoto(studentId, file) {

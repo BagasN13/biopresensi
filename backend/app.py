@@ -34,6 +34,8 @@ NIM_PATTERN = re.compile(r"^(?:\d{6,20}|-)$")
 ENROLLMENT_PATTERN = re.compile(
     r"^([A-Za-z0-9-]{1,16})_[A-Za-z0-9]+_[A-Za-z0-9]+_[12]\.jpg$"
 )
+MAX_BATCH_PHOTOS = 25
+
 QUALITY_MESSAGES = {
     "wajah_terlalu_kecil": "Wajah terlalu kecil; ambil foto lebih dekat.",
     "buram": "Foto buram; ulangi dengan kamera stabil.",
@@ -181,6 +183,16 @@ class RequestError(Exception):
         self.status = status
 
 
+class PhotoValidationError(Exception):
+    """Foto gagal validasi; ``kind`` untuk label status per sampel di UI."""
+
+    def __init__(self, message, kind="invalid_file", status=400):
+        super().__init__(message)
+        self.message = message
+        self.kind = kind
+        self.status = status
+
+
 def _cell_text(value):
     if value is None:
         return ""
@@ -286,7 +298,11 @@ def create_app(config=Config):
     config.ensure_dirs()
 
     app = Flask(__name__)
-    app.config["MAX_CONTENT_LENGTH"] = config.MAX_UPLOAD_MB * 1024 * 1024
+    # Batas total formulir: enrollment batch berisi banyak foto, sedangkan
+    # batas per foto diperiksa di analyze_photo (maks. MAX_UPLOAD_MB per berkas).
+    app.config["MAX_CONTENT_LENGTH"] = (
+        config.MAX_UPLOAD_MB * 1024 * 1024 * MAX_BATCH_PHOTOS
+    )
     app.config["SECRET_KEY"] = config.SECRET_KEY
     app.config["JSON_SORT_KEYS"] = False
 
@@ -514,52 +530,114 @@ def create_app(config=Config):
         gallery.invalidate()
         return jsonify({"student": serialize_student(updated)})
 
-    def store_photo(student_id, upload, replace=False):
-        if pipeline is None:
-            raise RequestError("Pipeline wajah tidak tersedia", 503)
-        if not upload or not upload.filename:
-            raise RequestError("Berkas foto wajib diunggah")
+    def analyze_photo(raw):
+        """Validasi satu berkas foto dan ekstrak embedding SFace (YuNet+SFace).
 
-        raw = upload.read()
+        Dipakai endpoint tunggal, validasi per sampel, dan enrollment batch.
+        Melempar PhotoValidationError dengan ``kind`` untuk status di UI.
+        """
+        if pipeline is None:
+            raise PhotoValidationError(
+                "Pipeline wajah tidak tersedia", kind="pipeline_unavailable", status=503
+            )
+        if len(raw) > config.MAX_UPLOAD_MB * 1024 * 1024:
+            raise PhotoValidationError(
+                f"Ukuran berkas maksimal {config.MAX_UPLOAD_MB} MB",
+                kind="too_large",
+                status=413,
+            )
         if not raw.startswith(b"\xff\xd8\xff"):
-            raise RequestError("Berkas harus berupa JPEG yang valid")
+            raise PhotoValidationError(
+                "Berkas harus berupa JPEG yang valid", kind="invalid_file"
+            )
 
         image = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
         if image is None:
-            raise RequestError("Gambar tidak dapat dibaca")
+            raise PhotoValidationError(
+                "Gambar tidak dapat dibaca", kind="invalid_file"
+            )
         height, width = image.shape[:2]
         if width < 640 or height < 480:
-            raise RequestError("Resolusi minimal 640 × 480 piksel")
+            raise PhotoValidationError(
+                f"Resolusi minimal 640 × 480 piksel (berkas ini {width}×{height})",
+                kind="too_small",
+            )
 
         faces = pipeline.detect(image)
+        if len(faces) == 0:
+            raise PhotoValidationError(
+                "Wajah tidak terdeteksi pada foto", kind="no_face"
+            )
         if len(faces) != 1:
-            raise RequestError("Foto enrollment harus memuat tepat satu wajah")
+            raise PhotoValidationError(
+                "Foto memuat lebih dari satu wajah; enrollment wajib tepat satu wajah",
+                kind="multiple_faces",
+            )
         quality_ok, reason = pipeline.quality_check(image, faces[0])
         if not quality_ok:
-            raise RequestError(
-                QUALITY_MESSAGES.get(reason, "Kualitas foto belum memenuhi syarat")
+            raise PhotoValidationError(
+                QUALITY_MESSAGES.get(reason, "Kualitas foto belum memenuhi syarat"),
+                kind="quality",
             )
 
         embedding = pipeline.embedding(image, faces[0])
         if embedding is None:
-            raise RequestError("Embedding wajah gagal dibuat")
+            raise PhotoValidationError(
+                "Embedding wajah gagal dibuat", kind="invalid_file"
+            )
 
-        digest = hashlib.sha256(raw).hexdigest()
-        if not replace and database.photo_exists(student_id, digest):
-            raise RequestError("Foto ini sudah pernah diunggah", 409)
+        return {
+            "image": image,
+            "embedding": embedding,
+            "face_score": round(float(faces[0][-1]), 4),
+            "width": int(width),
+            "height": int(height),
+            "size_bytes": len(raw),
+            "digest": hashlib.sha256(raw).hexdigest(),
+            "faces": 1,
+        }
 
+    def validate_photo(student_id, raw):
+        """Hasil validasi satu sampel untuk UI; tidak menulis apa pun."""
+        result = {
+            "valid": True,
+            "kind": "valid",
+            "message": "Wajah terdeteksi",
+            "faceScore": None,
+            "faces": 0,
+            "width": None,
+            "height": None,
+            "sizeBytes": len(raw),
+        }
+        try:
+            analyzed = analyze_photo(raw)
+        except PhotoValidationError as error:
+            result.update(valid=False, kind=error.kind, message=error.message)
+            return result
+        result.update(
+            faceScore=analyzed["face_score"],
+            faces=analyzed["faces"],
+            width=analyzed["width"],
+            height=analyzed["height"],
+        )
+        if student_id and database.photo_exists(student_id, analyzed["digest"]):
+            result.update(
+                valid=False,
+                kind="duplicate",
+                message="Foto duplikat; sudah pernah diunggah untuk mahasiswa ini",
+            )
+        return result
+
+    def persist_photo(student_id, analyzed):
+        """Simpan foto teranalisis + embedding SFace; kembalikan (photo_id, path)."""
         student_dir = config.ENROLLMENT_DIR / student_id
-        if replace:
-            for relative in database.delete_student_photos(student_id):
-                (config.ENROLLMENT_DIR / relative).unlink(missing_ok=True)
-            shutil.rmtree(student_dir, ignore_errors=True)
         student_dir.mkdir(parents=True, exist_ok=True)
 
         stored_name = f"{uuid.uuid4().hex}.jpg"
         stored_path = student_dir / stored_name
         # Simpan ulang JPEG agar metadata EXIF (termasuk lokasi) tidak tersimpan.
         encoded_ok, sanitized = cv2.imencode(
-            ".jpg", image, [int(cv2.IMWRITE_JPEG_QUALITY), 92]
+            ".jpg", analyzed["image"], [int(cv2.IMWRITE_JPEG_QUALITY), 92]
         )
         if not encoded_ok:
             raise RequestError("Gambar tidak dapat disimpan")
@@ -569,9 +647,9 @@ def create_app(config=Config):
             photo_id = database.add_enrollment(
                 student_id,
                 f"{student_id}/{stored_name}",
-                digest,
+                analyzed["digest"],
                 pipeline.model_name,
-                embedding,
+                analyzed["embedding"],
             )
         except INTEGRITY_ERRORS:
             stored_path.unlink(missing_ok=True)
@@ -579,12 +657,34 @@ def create_app(config=Config):
         except Exception:
             stored_path.unlink(missing_ok=True)
             raise
+        return photo_id, stored_path
+
+    def store_photo(student_id, upload, replace=False):
+        if pipeline is None:
+            raise RequestError("Pipeline wajah tidak tersedia", 503)
+        if not upload or not upload.filename:
+            raise RequestError("Berkas foto wajib diunggah")
+
+        try:
+            analyzed = analyze_photo(upload.read())
+        except PhotoValidationError as error:
+            raise RequestError(error.message, error.status) from error
+
+        if not replace and database.photo_exists(student_id, analyzed["digest"]):
+            raise RequestError("Foto ini sudah pernah diunggah", 409)
+
+        if replace:
+            for relative in database.delete_student_photos(student_id):
+                (config.ENROLLMENT_DIR / relative).unlink(missing_ok=True)
+            shutil.rmtree(config.ENROLLMENT_DIR / student_id, ignore_errors=True)
+
+        photo_id, _stored_path = persist_photo(student_id, analyzed)
 
         gallery.invalidate()
         return (
             serialize_student(database.get_student(student_id)),
             photo_id,
-            round(float(faces[0][-1]), 4),
+            analyzed["face_score"],
         )
 
     @app.post("/api/students/<student_id>/enroll")
@@ -643,6 +743,137 @@ def create_app(config=Config):
                 "student": student,
                 "photo": {"id": photo_id, "faceScore": face_score},
             }
+        )
+
+    @app.post("/api/students/<student_id>/photos/validate")
+    def validate_student_photo(student_id):
+        """Validasi satu sampel dengan YuNet tanpa menyimpan (status di UI)."""
+        require_student(student_id)
+        upload = request.files.get("file")
+        if not upload or not upload.filename:
+            return jsonify(
+                {
+                    "valid": False,
+                    "kind": "invalid_file",
+                    "message": "Berkas foto wajib diunggah",
+                    "faceScore": None,
+                    "faces": 0,
+                    "width": None,
+                    "height": None,
+                    "sizeBytes": 0,
+                }
+            ), 400
+        result = {"filename": upload.filename, **validate_photo(student_id, upload.read())}
+        status = 503 if result["kind"] == "pipeline_unavailable" else 200
+        return jsonify(result), status
+
+    @app.post("/api/students/<student_id>/photos/batch")
+    def enroll_student_photos_batch(student_id):
+        """Proses seluruh sampel foto sekaligus (jumlah dinamis, bukan wajib 10).
+
+        Semua berkas divalidasi/diekstrak embedding-nya lebih dulu; bila ada
+        yang gagal (termasuk duplikat di dalam batch atau di database), tidak
+        ada foto yang disimpan dan hasil per berkas dikembalikan ke UI.
+        """
+        require_student(student_id)
+        uploads = [u for u in request.files.getlist("files") if u and u.filename]
+        if not uploads:
+            uploads = [u for u in request.files.getlist("file") if u and u.filename]
+        if not uploads:
+            return api_error("Tidak ada berkas foto yang diunggah")
+        if len(uploads) > MAX_BATCH_PHOTOS:
+            return api_error(
+                f"Maksimal {MAX_BATCH_PHOTOS} foto per proses enrollment"
+            )
+
+        analyzed_items = []
+        results = []
+        seen_digests = set()
+        for index, upload in enumerate(uploads):
+            entry = {
+                "index": index,
+                "filename": upload.filename,
+                "valid": True,
+                "kind": "valid",
+                "message": "Wajah terdeteksi",
+                "faceScore": None,
+            }
+            try:
+                analyzed = analyze_photo(upload.read())
+            except PhotoValidationError as error:
+                entry.update(valid=False, kind=error.kind, message=error.message)
+                if error.kind == "pipeline_unavailable":
+                    return api_error(error.message, 503)
+                results.append(entry)
+                analyzed_items.append(None)
+                continue
+            entry.update(
+                faceScore=analyzed["face_score"],
+                width=analyzed["width"],
+                height=analyzed["height"],
+                sizeBytes=analyzed["size_bytes"],
+            )
+            if analyzed["digest"] in seen_digests:
+                entry.update(
+                    valid=False,
+                    kind="duplicate",
+                    message="Foto duplikat di dalam kumpulan sampel ini",
+                )
+            elif database.photo_exists(student_id, analyzed["digest"]):
+                entry.update(
+                    valid=False,
+                    kind="duplicate",
+                    message="Foto duplikat; sudah pernah diunggah untuk mahasiswa ini",
+                )
+            seen_digests.add(analyzed["digest"])
+            results.append(entry)
+            analyzed_items.append(analyzed if entry["valid"] else None)
+
+        if any(not entry["valid"] for entry in results):
+            return (
+                jsonify(
+                    {
+                        "error": "Ada sampel foto yang belum memenuhi syarat; "
+                        "perbaiki lalu simpan kembali. Tidak ada foto yang disimpan.",
+                        "results": results,
+                    }
+                ),
+                400,
+            )
+
+        saved = []
+        try:
+            for upload, analyzed in zip(uploads, analyzed_items):
+                photo_id, stored_path = persist_photo(student_id, analyzed)
+                saved.append((photo_id, stored_path, upload.filename, analyzed))
+        except Exception:
+            # Batch bersifat atomik: batalkan foto yang sudah tersimpan.
+            for photo_id, stored_path, _name, _analyzed in saved:
+                relative = database.delete_photo(photo_id)
+                if relative:
+                    (config.ENROLLMENT_DIR / relative).unlink(missing_ok=True)
+                stored_path.unlink(missing_ok=True)
+            gallery.invalidate()
+            raise
+
+        gallery.invalidate()
+        return (
+            jsonify(
+                {
+                    "student": serialize_student(database.get_student(student_id)),
+                    "photos": [
+                        {
+                            "id": saved_photo_id,
+                            "filename": name,
+                            "faceScore": analyzed["face_score"],
+                        }
+                        for saved_photo_id, _path, name, analyzed in saved
+                    ],
+                    "saved": len(saved),
+                    "results": results,
+                }
+            ),
+            201,
         )
 
     @app.post("/api/students/import")
