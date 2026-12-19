@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import Icon from './Icon'
 
 const DEFAULT_SLOTS = 10
+const MAX_BATCH_PHOTOS = 25
 const MAX_FILE_BYTES = 5 * 1024 * 1024
 const MIN_WIDTH = 640
 const MIN_HEIGHT = 480
@@ -53,10 +54,22 @@ async function sha256(file) {
 
 export default function SamplePhotoUploader({ student, onValidatePhoto, onEnrollPhotos }) {
   const keySeq = useRef(0)
+  const assignSeqRef = useRef(0)
   const inputRefs = useRef({})
+  const bulkInputRef = useRef(null)
   const slotsRef = useRef([])
-  const [slots, setSlots] = useState(() => makeSlots(DEFAULT_SLOTS))
+  const queueRef = useRef([])
+  const processingQueueRef = useRef(false)
+  const mountedRef = useRef(false)
+  const studentIdRef = useRef(student?.id ?? null)
+  const [slots, setSlots] = useState(() => {
+    const initial = makeSlots(DEFAULT_SLOTS)
+    slotsRef.current = initial
+    return initial
+  })
   const [dragKey, setDragKey] = useState(null)
+  const [dragOverBulk, setDragOverBulk] = useState(false)
+  const [notice, setNotice] = useState('')
   const [saving, setSaving] = useState(false)
   const [report, setReport] = useState(null)
 
@@ -68,6 +81,7 @@ export default function SamplePhotoUploader({ student, onValidatePhoto, onEnroll
   function makeEmpty() {
     return {
       key: nextKey(),
+      token: 0,
       file: null,
       preview: null,
       status: 'empty',
@@ -88,52 +102,56 @@ export default function SamplePhotoUploader({ student, onValidatePhoto, onEnroll
     if (slot?.preview) URL.revokeObjectURL(slot.preview)
   }
 
-  useEffect(() => {
-    slotsRef.current = slots
-  }, [slots])
+  function commitSlots(updater) {
+    const next = typeof updater === 'function' ? updater(slotsRef.current) : updater
+    slotsRef.current = next
+    setSlots(next)
+  }
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      queueRef.current = []
       slotsRef.current.forEach(revoke)
-    },
-    [],
-  )
+    }
+  }, [])
 
   // Ganti mahasiswa: mulai lagi dari 10 field kosong.
   useEffect(() => {
+    studentIdRef.current = student?.id ?? null
+    queueRef.current = []
     setReport(null)
+    setNotice('')
     setSaving(false)
-    setSlots((previous) => {
-      previous.forEach(revoke)
-      return makeSlots(DEFAULT_SLOTS)
-    })
+    setDragOverBulk(false)
+    setDragKey(null)
+    slotsRef.current.forEach(revoke)
+    commitSlots(makeSlots(DEFAULT_SLOTS))
   }, [student?.id])
 
   function patchSlot(key, patch) {
-    setSlots((previous) =>
+    commitSlots((previous) =>
       previous.map((slot) => (slot.key === key ? { ...slot, ...patch } : slot)),
     )
   }
 
-  async function assignFile(key, file) {
-    if (!file) return
-    const previous = slotsRef.current.find((slot) => slot.key === key)
-    if (previous?.preview) URL.revokeObjectURL(previous.preview)
-    patchSlot(key, {
-      file,
-      preview: URL.createObjectURL(file),
-      status: 'checking',
-      kind: null,
-      message: 'Memeriksa wajah dengan YuNet…',
-      faceScore: null,
-      width: null,
-      height: null,
-      hash: null,
-    })
-    setReport(null)
+  function isCurrentAssignment(key, token, studentId) {
+    return (
+      mountedRef.current &&
+      studentIdRef.current === studentId &&
+      slotsRef.current.some((slot) => slot.key === key && slot.token === token)
+    )
+  }
 
-    const invalid = (message, kind = 'invalid_file') =>
-      patchSlot(key, { status: 'invalid', kind, message })
+  async function validateTask({ key, token, studentId, file }) {
+    if (!isCurrentAssignment(key, token, studentId)) return
+    patchSlot(key, { message: 'Memeriksa wajah dengan YuNet…' })
+
+    const invalid = (message, kind = 'invalid_file', extra = {}) => {
+      if (!isCurrentAssignment(key, token, studentId)) return
+      patchSlot(key, { ...extra, status: 'invalid', kind, message })
+    }
 
     if (!/^image\/jpeg$/.test(file.type) && !/\.jpe?g$/i.test(file.name)) {
       invalid('Berkas harus berformat JPG/JPEG.')
@@ -145,15 +163,16 @@ export default function SamplePhotoUploader({ student, onValidatePhoto, onEnroll
     }
 
     const hash = await sha256(file)
+    if (!isCurrentAssignment(key, token, studentId)) return
     if (hash) {
       const duplicate = slotsRef.current.some(
         (slot) => slot.key !== key && slot.file && slot.hash === hash,
       )
       if (duplicate) {
-        patchSlot(key, { hash })
-        invalid('Foto duplikat dengan sampel lain pada kumpulan ini.', 'duplicate')
+        invalid('Foto duplikat dengan sampel lain pada kumpulan ini.', 'duplicate', { hash })
         return
       }
+      patchSlot(key, { hash })
     }
 
     let size
@@ -163,17 +182,19 @@ export default function SamplePhotoUploader({ student, onValidatePhoto, onEnroll
       invalid('Berkas gambar tidak dapat dibaca.')
       return
     }
+    if (!isCurrentAssignment(key, token, studentId)) return
     if (size.width < MIN_WIDTH || size.height < MIN_HEIGHT) {
-      patchSlot(key, { width: size.width, height: size.height, hash })
       invalid(
         `Resolusi minimal ${MIN_WIDTH}×${MIN_HEIGHT} piksel (berkas ini ${size.width}×${size.height}).`,
         'too_small',
+        { width: size.width, height: size.height, hash },
       )
       return
     }
 
     try {
-      const result = await onValidatePhoto(student.id, file)
+      const result = await onValidatePhoto(studentId, file)
+      if (!isCurrentAssignment(key, token, studentId)) return
       patchSlot(key, {
         hash,
         width: result.width ?? size.width,
@@ -184,6 +205,7 @@ export default function SamplePhotoUploader({ student, onValidatePhoto, onEnroll
         message: result.message || (result.valid ? 'Wajah terdeteksi' : ''),
       })
     } catch (error) {
+      if (!isCurrentAssignment(key, token, studentId)) return
       patchSlot(key, {
         hash,
         width: size.width,
@@ -195,17 +217,126 @@ export default function SamplePhotoUploader({ student, onValidatePhoto, onEnroll
     }
   }
 
+  async function drainValidationQueue() {
+    if (processingQueueRef.current) return
+    processingQueueRef.current = true
+    try {
+      while (queueRef.current.length > 0) {
+        const task = queueRef.current.shift()
+        await validateTask(task)
+      }
+    } finally {
+      processingQueueRef.current = false
+      if (queueRef.current.length > 0 && mountedRef.current) {
+        drainValidationQueue()
+      }
+    }
+  }
+
+  function enqueueValidations(tasks) {
+    if (!tasks.length) return
+    queueRef.current.push(...tasks)
+    if (!processingQueueRef.current) {
+      drainValidationQueue()
+    }
+  }
+
+  function assignFiles(fileList, startKey = null) {
+    if (saving || !student) return
+    const incoming = Array.from(fileList || []).filter(Boolean)
+    if (!incoming.length) return
+
+    const current = slotsRef.current
+    const startIndex = startKey ? current.findIndex((slot) => slot.key === startKey) : -1
+    const replacing = startIndex >= 0 && Boolean(current[startIndex].file)
+    const filledCount = current.filter((slot) => slot.file).length
+    const capacity = Math.max(0, MAX_BATCH_PHOTOS - (filledCount - (replacing ? 1 : 0)))
+
+    if (capacity === 0) {
+      setNotice(
+        `Batas maksimal ${MAX_BATCH_PHOTOS} foto per unggahan sudah tercapai. Hapus foto terlebih dahulu untuk menambah.`,
+      )
+      return
+    }
+
+    const accepted = incoming.slice(0, capacity)
+    const skipped = incoming.length - accepted.length
+
+    const targetIndices = []
+    const seen = new Set()
+    const addTarget = (idx) => {
+      if (idx >= 0 && !seen.has(idx)) {
+        seen.add(idx)
+        targetIndices.push(idx)
+      }
+    }
+
+    if (startIndex >= 0) addTarget(startIndex)
+    const begin = startIndex >= 0 ? startIndex + 1 : 0
+    for (let i = begin; i < current.length; i += 1) {
+      if (!current[i].file) addTarget(i)
+    }
+    for (let i = 0; i < begin; i += 1) {
+      if (!current[i].file) addTarget(i)
+    }
+
+    const nextSlots = [...current]
+    while (targetIndices.length < accepted.length && nextSlots.length < MAX_BATCH_PHOTOS) {
+      const idx = nextSlots.length
+      nextSlots.push(makeEmpty())
+      addTarget(idx)
+    }
+
+    const tasks = []
+    accepted.forEach((file, i) => {
+      const targetIndex = targetIndices[i]
+      if (targetIndex == null) return
+      const previous = nextSlots[targetIndex]
+      revoke(previous)
+      assignSeqRef.current += 1
+      const token = assignSeqRef.current
+      nextSlots[targetIndex] = {
+        ...previous,
+        token,
+        file,
+        preview: URL.createObjectURL(file),
+        status: 'checking',
+        kind: null,
+        message: 'Menunggu pemeriksaan wajah dengan YuNet…',
+        faceScore: null,
+        width: null,
+        height: null,
+        hash: null,
+      }
+      tasks.push({ key: previous.key, token, studentId: student.id, file })
+    })
+
+    commitSlots(nextSlots)
+    setReport(null)
+    setNotice(
+      skipped > 0
+        ? `Maksimal ${MAX_BATCH_PHOTOS} foto per unggahan. ${accepted.length} foto ditambahkan; ${skipped} foto lainnya tidak dimasukkan.`
+        : '',
+    )
+    enqueueValidations(tasks)
+  }
+
   function removeSlot(key) {
+    if (saving) return
     const slot = slotsRef.current.find((item) => item.key === key)
     revoke(slot)
-    setSlots((previous) =>
+    delete inputRefs.current[key]
+    setNotice('')
+    commitSlots((previous) =>
       previous.length > 1 ? previous.filter((item) => item.key !== key) : previous,
     )
   }
 
   function addSlotAfter(key) {
+    if (saving || slotsRef.current.length >= MAX_BATCH_PHOTOS) return
     const empty = makeEmpty()
-    setSlots((previous) => {
+    commitSlots((previous) => {
+      if (previous.length >= MAX_BATCH_PHOTOS) return previous
       const index = previous.findIndex((slot) => slot.key === key)
       if (index < 0) return [...previous, empty]
       return [...previous.slice(0, index + 1), empty, ...previous.slice(index + 1)]
@@ -213,50 +344,83 @@ export default function SamplePhotoUploader({ student, onValidatePhoto, onEnroll
   }
 
   function openPicker(key) {
+    if (saving) return
     inputRefs.current[key]?.click()
+  }
+
+  function openBulkPicker() {
+    if (saving || filled.length >= MAX_BATCH_PHOTOS) return
+    bulkInputRef.current?.click()
   }
 
   function handleSlotDrop(event, key) {
     event.preventDefault()
     event.stopPropagation()
     setDragKey(null)
-    const file = event.dataTransfer.files?.[0]
-    if (file) assignFile(key, file)
+    setDragOverBulk(false)
+    assignFiles(event.dataTransfer.files, key)
+  }
+
+  function handleBulkDragOver(event) {
+    event.preventDefault()
+    if (!saving) setDragOverBulk(true)
+  }
+
+  function handleBulkDragLeave(event) {
+    if (!event.currentTarget.contains(event.relatedTarget)) {
+      setDragOverBulk(false)
+    }
+  }
+
+  function handleBulkDrop(event) {
+    event.preventDefault()
+    event.stopPropagation()
+    setDragOverBulk(false)
+    setDragKey(null)
+    assignFiles(event.dataTransfer.files)
   }
 
   const filled = slots.filter((slot) => slot.file)
   const checking = filled.filter((slot) => slot.status === 'checking').length
   const invalidFilled = filled.filter((slot) => slot.status === 'invalid').length
   const validFilled = filled.filter((slot) => slot.status === 'valid')
-  const canSave = validFilled.length > 0 && checking === 0 && invalidFilled === 0 && !saving
+  const canSave =
+    validFilled.length > 0 &&
+    validFilled.length <= MAX_BATCH_PHOTOS &&
+    checking === 0 &&
+    invalidFilled === 0 &&
+    !saving
 
   async function handleSave() {
     if (!canSave) return
+    const studentId = student.id
     const targets = validFilled
     setSaving(true)
+    setNotice('')
     setReport(null)
     try {
       const data = await onEnrollPhotos(
-        student.id,
+        studentId,
         targets.map((slot) => slot.file),
       )
+      if (!mountedRef.current || studentIdRef.current !== studentId) return
+      queueRef.current = []
       setReport({
         valid: true,
         message:
-          `Berhasil memproses ${data.saved} sampel foto untuk ${student.id}. ` +
+          `Berhasil memproses ${data.saved} sampel foto untuk ${studentId}. ` +
           `Total ${data.student.photos} foto tersimpan di galeri enrollment.`,
       })
-      setSlots((previous) => {
-        previous.forEach(revoke)
-        return makeSlots(DEFAULT_SLOTS)
-      })
+      slotsRef.current.forEach(revoke)
+      commitSlots(makeSlots(DEFAULT_SLOTS))
     } catch (error) {
+      if (!mountedRef.current || studentIdRef.current !== studentId) return
       setReport({ valid: false, message: error.message || 'Enrollment gagal. Coba lagi.' })
       const results = error.data?.results
       if (Array.isArray(results)) {
         results.forEach((result) => {
           const slot = targets[result.index]
-          if (slot) {
+          if (slot && isCurrentAssignment(slot.key, slot.token, studentId)) {
             patchSlot(slot.key, {
               status: result.valid ? 'valid' : 'invalid',
               kind: result.kind ?? null,
@@ -267,7 +431,9 @@ export default function SamplePhotoUploader({ student, onValidatePhoto, onEnroll
         })
       }
     } finally {
-      setSaving(false)
+      if (mountedRef.current && studentIdRef.current === studentId) {
+        setSaving(false)
+      }
     }
   }
 
@@ -296,6 +462,47 @@ export default function SamplePhotoUploader({ student, onValidatePhoto, onEnroll
         </span>
       </div>
 
+      <div
+        className={`sample-bulk ${dragOverBulk ? 'is-dragover' : ''}`}
+        onDragOver={handleBulkDragOver}
+        onDragLeave={handleBulkDragLeave}
+        onDrop={handleBulkDrop}
+      >
+        <input
+          ref={bulkInputRef}
+          type="file"
+          accept=".jpg,.jpeg,image/jpeg"
+          multiple
+          className="sr-only"
+          aria-label="Pilih beberapa foto sampel sekaligus"
+          onChange={(event) => {
+            assignFiles(event.target.files)
+            event.target.value = ''
+          }}
+        />
+        <div className="sample-bulk__text">
+          <strong>Unggah banyak foto sekaligus</strong>
+          <span>
+            Tarik beberapa foto ke sini atau pilih sekaligus (maks. {MAX_BATCH_PHOTOS} foto)
+          </span>
+        </div>
+        <button
+          type="button"
+          className="btn btn--surface sample-bulk__btn"
+          onClick={openBulkPicker}
+          disabled={saving || filled.length >= MAX_BATCH_PHOTOS}
+        >
+          <Icon name="photo_library" size={16} />
+          Pilih Banyak Foto
+        </button>
+      </div>
+
+      {notice ? (
+        <p className="sample-hint sample-hint--error" role="status">
+          {notice}
+        </p>
+      ) : null}
+
       <div className="sample-list">
         {slots.map((slot, index) => {
           const statusLabel =
@@ -313,7 +520,9 @@ export default function SamplePhotoUploader({ student, onValidatePhoto, onEnroll
                 role="button"
                 tabIndex={0}
                 title={
-                  slot.file ? 'Klik untuk mengganti foto' : 'Klik untuk memilih foto sampel'
+                  slot.file
+                    ? 'Klik untuk mengganti atau tarik beberapa foto'
+                    : 'Klik atau tarik foto sampel (bisa lebih dari satu)'
                 }
                 onClick={() => openPicker(slot.key)}
                 onKeyDown={(event) => {
@@ -324,7 +533,7 @@ export default function SamplePhotoUploader({ student, onValidatePhoto, onEnroll
                 }}
                 onDragOver={(event) => {
                   event.preventDefault()
-                  setDragKey(slot.key)
+                  if (!saving) setDragKey(slot.key)
                 }}
                 onDragLeave={() =>
                   setDragKey((current) => (current === slot.key ? null : current))
@@ -337,10 +546,11 @@ export default function SamplePhotoUploader({ student, onValidatePhoto, onEnroll
                   }}
                   type="file"
                   accept=".jpg,.jpeg,image/jpeg"
+                  multiple
                   className="sr-only"
                   aria-label={`Pilih foto Sampel Foto ${index + 1}`}
                   onChange={(event) => {
-                    assignFile(slot.key, event.target.files?.[0])
+                    assignFiles(event.target.files, slot.key)
                     event.target.value = ''
                   }}
                 />
@@ -362,7 +572,7 @@ export default function SamplePhotoUploader({ student, onValidatePhoto, onEnroll
                       ? `${formatSize(slot.file.size)}${
                           slot.width && slot.height ? ` · ${slot.width}×${slot.height}` : ''
                         }`
-                      : 'Klik untuk memilih foto'}
+                      : 'Klik atau tarik foto (bisa banyak)'}
                   </span>
                 </span>
 
@@ -401,9 +611,13 @@ export default function SamplePhotoUploader({ student, onValidatePhoto, onEnroll
                 <button
                   type="button"
                   className="sample-row__icon sample-row__icon--add"
-                  disabled={saving}
+                  disabled={saving || slots.length >= MAX_BATCH_PHOTOS}
                   aria-label={`Tambah sampel foto setelah Sampel Foto ${index + 1}`}
-                  title="Tambah sampel foto di bawah field ini"
+                  title={
+                    slots.length >= MAX_BATCH_PHOTOS
+                      ? 'Batas maksimal 25 sampel per unggahan'
+                      : 'Tambah sampel foto di bawah field ini'
+                  }
                   onClick={(event) => {
                     event.stopPropagation()
                     addSlotAfter(slot.key)
@@ -440,7 +654,10 @@ export default function SamplePhotoUploader({ student, onValidatePhoto, onEnroll
       ) : checking > 0 ? (
         <p className="sample-hint">Menunggu validasi YuNet untuk {checking} foto…</p>
       ) : (
-        <p className="sample-hint">JPEG min. 640×480 · maks. 5 MB per foto · duplikat ditolak</p>
+        <p className="sample-hint">
+          JPEG min. 640×480 · maks. 5 MB/foto · maks. {MAX_BATCH_PHOTOS} foto/unggahan · duplikat
+          ditolak
+        </p>
       )}
 
       <button
