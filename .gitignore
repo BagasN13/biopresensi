@@ -10,3 +10,46 @@ backend/data/
 backend/models/*.onnx
 __pycache__/
 .venv/
+
+# Dokumen Word
+*.doc
+*.docx
+*.docm
+*.dot
+*.dotx
+*.dotm
+*.odt
+*.rtf
+*.pages
+*.gdoc
+
+# Spreadsheet Excel / Sheets
+*.xls
+*.xlsx
+*.xlsm
+*.xlsb
+*.xlt
+*.xltx
+*.xltm
+*.xlam
+*.ods
+*.numbers
+*.gsheet
+*.csv
+
+# Presentasi
+*.ppt
+*.pptx
+*.pptm
+*.pps
+*.ppsx
+*.ppsm
+*.pot
+*.potx
+*.potm
+*.odp
+*.key
+*.gslides
+
+# Dokumen PDF
+*.pdf
