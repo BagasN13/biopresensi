@@ -1,3 +1,4 @@
+import threading
 from pathlib import Path
 
 import cv2
@@ -5,6 +6,9 @@ import numpy as np
 
 DETECTION_MODEL = "face_detection_yunet_2023mar.onnx"
 RECOGNITION_MODEL = "face_recognition_sface_2021dec.onnx"
+# YuNet's score drops on very large inputs (4032px phone photos scored
+# 0.72-0.82, below the 0.85 threshold); detect on a downscaled copy.
+MAX_DETECTION_SIDE = 1920
 
 MODEL_SHA256 = {
     DETECTION_MODEL: "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4",
@@ -56,6 +60,11 @@ class FacePipeline:
             str(detection_path), "", (320, 320), detection_score, 0.3, 5000
         )
         self.recognizer = cv2.FaceRecognizerSF.create(str(recognition_path), "")
+        # Detektor/recognizer OpenCV tidak thread-safe dan dipakai bersama oleh
+        # thread kamera (real-time) dan request upload. ``setInputSize`` +
+        # ``detect`` harus atomik, bila tidak ukuran input dari panggilan lain
+        # bisa menyusup di antaranya dan OpenCV melempar error.
+        self._lock = threading.Lock()
         self.model_name = "SFace 128-D cosine"
         self.min_face_px = min_face_px
         self.blur_threshold = blur_threshold
@@ -64,10 +73,22 @@ class FacePipeline:
 
     def detect(self, frame):
         height, width = frame.shape[:2]
-        self.detector.setInputSize((width, height))
-        _, faces = self.detector.detect(frame)
+        scale = min(1.0, MAX_DETECTION_SIDE / max(width, height))
+        if scale < 1.0:
+            resized = cv2.resize(
+                frame,
+                (max(1, round(width * scale)), max(1, round(height * scale))),
+            )
+        else:
+            resized = frame
+        with self._lock:
+            self.detector.setInputSize((resized.shape[1], resized.shape[0]))
+            _, faces = self.detector.detect(resized)
         if faces is None:
             return np.empty((0, 15), dtype=np.float32)
+        if scale < 1.0:
+            faces = faces.copy()
+            faces[:, :14] *= 1.0 / scale
         return faces
 
     def quality_check(self, frame, face):
@@ -94,8 +115,9 @@ class FacePipeline:
         return True, "ok"
 
     def embedding(self, frame, face):
-        aligned = self.recognizer.alignCrop(frame, face)
-        feature = self.recognizer.feature(aligned).reshape(-1).astype(np.float32)
+        with self._lock:
+            aligned = self.recognizer.alignCrop(frame, face)
+            feature = self.recognizer.feature(aligned).reshape(-1).astype(np.float32)
         norm = float(np.linalg.norm(feature))
         if norm == 0:
             return None
